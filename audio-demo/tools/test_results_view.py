@@ -579,6 +579,24 @@ def test_markup_is_escaped_everywhere():
     assert 'href="steps/s%26b%20%231.steps"' in text
 
 
+def test_in_progress_run_says_so_and_complete_doesnt():
+    checks = [{"id": "a", "title": "Step 1", "verdict": "passed"}]
+    live = _folder({"checks.json": json.dumps({"title": "t", "status": "in progress",
+                                               "now": "Step 2", "checks": checks})})
+    assert rv.main([str(live), "--no-open"]) == 0
+    text = (live / "results.html").read_text(encoding="utf-8")
+    assert "<title>Results (in progress): t</title>" in text
+    assert "This run is still going." in text and "1 checks so far" in text and "Now testing: Step 2." in text
+    assert not (live / "results.html.tmp").exists()
+    for status in ("complete", None):
+        data = {"title": "t", "now": "Step 2", "checks": checks}
+        if status:
+            data["status"] = status
+        done = _folder({"checks.json": json.dumps(data)})
+        text = rv.render(rv.load(done), done)
+        assert "still going" not in text and "(in progress)" not in text and "Now testing" not in text
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]
     failed = 0

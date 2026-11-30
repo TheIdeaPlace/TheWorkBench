@@ -41,6 +41,7 @@ import argparse
 import ast
 import html
 import json
+import os
 import re
 import sys
 import webbrowser
@@ -57,6 +58,8 @@ MANIFEST = """checks.json, in the run folder (paths in it are relative to that f
   "build": "0.6.4 bld12", "date": "2026-11-29", "vm": "ClaudeTesting-3",
   "screen_readers": ["NVDA 2026.2", "JAWS 2027"],
   "notes": "anything about the whole run",
+  "status": "in progress",   in progress while the run goes on, complete at the end (missing: complete)
+  "now": "what is being tested right now (only while in progress)",
   "checks": [
     {
       "id": "plan-enter",                        required, unique
@@ -772,6 +775,8 @@ class RunInfo:
     vm: str = ""
     screen_readers: list[str] = field(default_factory=list)
     notes: str = ""
+    status: str = ""               # "in progress" or "complete"; "" when there's no checks.json
+    now: str = ""                  # what the tester is on, while the run is in progress
     manifest: bool = False
     checks: list[Check] = field(default_factory=list)
     loose_props: list[Props] = field(default_factory=list)
@@ -809,11 +814,24 @@ def _items(obj: dict, key: str, kind, where: str, problems: list[str]) -> list:
     return good
 
 
+IN_PROGRESS = {"in progress", "running", "started", "ongoing", "partial"}
+
+
+def normalise_status(v) -> str:
+    """'in progress' for a run still going, 'complete' otherwise (a missing status is an older,
+    finished run)."""
+    s = " ".join(str(v or "").replace("_", " ").replace("-", " ").lower().split())
+    return "in progress" if s in IN_PROGRESS else "complete"
+
+
 def from_manifest(folder: Path, data) -> RunInfo:
     if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
         raise SystemExit('checks.json needs an object with a "checks" list.\n\n' + MANIFEST)
     info = RunInfo(_text(data.get("title")) or folder.name, _text(data.get("build")), _text(data.get("date")),
                    _text(data.get("vm")), notes=_text(data.get("notes")), manifest=True)
+    info.status = normalise_status(data.get("status"))
+    if info.status == "in progress":
+        info.now = _text(data.get("now"))
     srs = data.get("screen_readers")
     if isinstance(srs, str):
         info.screen_readers = [srs]
@@ -1146,11 +1164,17 @@ def render(info: RunInfo, page_dir: Path) -> str:
     used: set[str] = set()
     ids = [slug(c.id, used) for c in info.checks]
     counts = count_verdicts(info)
-    title = f"Results: {info.title}"
+    live = info.status == "in progress"
+    title = f"Results{' (in progress)' if live else ''}: {info.title}"
     out = ["<!DOCTYPE html>", '<html lang="en">', "<head>", '<meta charset="utf-8">',
            '<meta name="viewport" content="width=device-width, initial-scale=1">',
            f"<title>{esc(title)}</title>", f"<style>{CSS}</style>", "</head>", "<body>", "<main>",
            f"<h1>{esc(title)}</h1>"]
+    if live:
+        now = f" Now testing: {esc(info.now)}." if info.now else ""
+        out.append(f"<p><strong>This run is still going.</strong> {len(info.checks)} checks so far, "
+                   f"page updated {esc(datetime.now().strftime('%Y-%m-%d %H:%M'))}.{now} "
+                   "Refresh the page (F5) for the latest.</p>")
 
     out.append('<h2 id="summary">Summary</h2>')
     facts = [("Build", info.build), ("Date", info.date), ("VM", info.vm),
@@ -1242,7 +1266,10 @@ def main(argv: list[str] | None = None) -> int:
     if not out.parent.is_dir():
         print(f"No such folder for the page: {out.parent}", file=sys.stderr)
         return 2
-    out.write_text(render(info, out.parent), encoding="utf-8")
+    # Write beside the page and swap it in, so a refresh in the middle of a rebuild never shows half a page.
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(render(info, out.parent), encoding="utf-8")
+    os.replace(tmp, out)
     counts = count_verdicts(info)
     summary = ", ".join(f"{n} {verdict_words(v).lower()}" for v, n in counts.items())
     print(f"{len(info.checks)} checks ({summary or 'none'})")
