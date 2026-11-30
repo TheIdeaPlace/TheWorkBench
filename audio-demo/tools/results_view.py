@@ -266,7 +266,15 @@ def keys_in_words(sendkeys: str) -> str:
         i += 1
     if all_plain and len(plain) > 1:
         return f'Type "{"".join(plain)}"'
-    return ", ".join(chords) if chords else sendkeys
+    # The same key several times running is said once with a count: "Right Arrow 5 times".
+    grouped: list[list] = []
+    for ch in chords:
+        if grouped and grouped[-1][0] == ch and not ch.endswith(" times"):
+            grouped[-1][1] += 1
+        else:
+            grouped.append([ch, 1])
+    words = [ch if n == 1 else f"{ch} {n} times" for ch, n in grouped]
+    return ", ".join(words) if words else sendkeys
 
 
 def step_in_words(op: str, arg: str) -> str:

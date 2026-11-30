@@ -200,7 +200,9 @@ def test_keys_in_words():
     cases = {"^+a": "Ctrl+Shift+A", "+{TAB}": "Shift+Tab", "%{F4}": "Alt+F4", "{TAB 3}": "Tab 3 times",
              "^{ENTER}": "Ctrl+Enter", "{ESC}": "Escape", "%p": "Alt+P", "a": "A", "~": "Enter",
              "{DOWN}": "Down Arrow", "abc": 'Type "abc"', "+(ab)": "Shift+A, Shift+B", "{+}": "+",
-             "{SPACE}": "Space", "^{END}": "Ctrl+End", "{PGDN}": "Page Down"}
+             "{SPACE}": "Space", "^{END}": "Ctrl+End", "{PGDN}": "Page Down",
+             "{RIGHT}{RIGHT}{RIGHT}{RIGHT}{RIGHT}": "Right Arrow 5 times",
+             "{DOWN}{DOWN}{TAB}": "Down Arrow 2 times, Tab", "aa": 'Type "aa"'}
     for keys, words in cases.items():
         assert rv.keys_in_words(keys) == words, (keys, rv.keys_in_words(keys))
     assert rv.step_in_words("n", "t") == "Insert+T"
