@@ -40,6 +40,8 @@ do.
 | `tools\speechlog.py` | Reads NVDA's log: every utterance as text, timed against a clip's key presses |
 | `tools\srcheck.py` | Checks what was said against a steps file's expectations; writes a report, or a baseline |
 | `tools\test_srcheck.py` | Self-tests for the NVDA log parser and the checker (no VM or models needed) |
+| `tools\results_view.py`, `tools\results-view.cmd` | `results-view <run folder>`: one accessible HTML page for a test run, from its `checks.json` (or by file names): a heading per check with its verdict, key by key tables of NVDA's and JAWS's speech, the native comparison, properties with and without JAWS, and links to the raw files. Standard library only; `--help` gives the `checks.json` format |
+| `tools\test_results_view.py` | Self-tests for the viewer: the speech cleaner on real samples, both ways of pairing files, and the page's headings and tables |
 | `tools\produce.py` | Builds the MP3 from the script, the host voices and the clips, with chapters, and optionally a transcript |
 | `tools\test_produce.py` | Self-tests for the clip-start check, script parsing and chapter metadata (no models needed) |
 | `tools\transcribe.py` | Whisper transcripts, to check what the screen reader said |

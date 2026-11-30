@@ -87,10 +87,17 @@ pacing and interruptions to the person's listening.
    rather than the app's, and keep it. The next run against a new build then shows exactly what
    changed.
 
+9. **Make the results page.** Write `checks.json` in the project folder: one entry per check,
+   with its verdict (passed, failed, couldn't follow, differs from native, not run), notes, and
+   the files that belong to it (`results_view.py --help` gives the format). Then run
+   `& "$env:AUDIODEMO_HOME\tools\results-view.cmd" <folder> --no-open`. It writes
+   `results.html`: a heading per check with its verdict, and a table of what was said for each
+   key. Without `checks.json` it still pairs the files by name, with no verdicts.
+
 ## Reporting
 
 Give the person:
-- the check report;
+- the path of `results.html`, and the check report;
 - a short list of findings, each with its key path, what was said, what should be said and why
   (file:line in the app); and
 - a listening list for what text can't show. That covers whether the speech is clear, whether

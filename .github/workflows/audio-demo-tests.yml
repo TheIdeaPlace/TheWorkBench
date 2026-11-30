@@ -1,0 +1,39 @@
+name: audio-demo tests
+
+# The audio-demo tools' self-tests that need no VM, models or browser: the NVDA log parser and
+# speech checker (test_srcheck.py) and the results viewer (test_results_view.py). Both are
+# standard library only. Windows is where they're used; Linux checks nothing depends on it.
+#
+# Scoped by path so other projects in this repo don't trigger a run.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'audio-demo/tools/**'
+      - '.github/workflows/audio-demo-tests.yml'
+  pull_request:
+    paths:
+      - 'audio-demo/tools/**'
+      - '.github/workflows/audio-demo-tests.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Speech checker tests
+        run: python -I audio-demo/tools/test_srcheck.py
+      - name: Results viewer tests
+        run: python -I audio-demo/tools/test_results_view.py
