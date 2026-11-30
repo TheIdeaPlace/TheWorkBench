@@ -157,10 +157,13 @@ def _top_level_tokens(seq: str) -> list[tuple[str, str]]:
     return out
 
 
+MODIFIERS = re.compile(r"(?:(?:Ctrl|Control|Alt|Shift|Windows|Insert|NVDA|Caps Lock)\+)+")
+
+
 def clean_nvda(seq: str) -> list[str]:
     """The words NVDA spoke in one speech sequence, as a list of items, with its command objects
-    dropped. A spelled character (inside CharacterModeCommand(True) ... (False)), or a single
-    character straight after an item ending in '+', is joined to that item: 'Alt+', 'i' is "Alt+I"."""
+    dropped. A key spelled after a modifier is joined to it: 'Alt+', CharacterModeCommand(True), 'i'
+    is "Alt+I". Nothing else is joined, so 'C++', '1' stay two items."""
     items: list[str] = []
     char_mode = False
     for kind, text in _top_level_tokens(seq):
@@ -171,7 +174,7 @@ def clean_nvda(seq: str) -> list[str]:
         t = " ".join(text.split())
         if not t:
             continue
-        if items and items[-1].endswith("+") and (char_mode or len(t) == 1):
+        if items and char_mode and MODIFIERS.fullmatch(items[-1]):
             items[-1] += t.upper() if len(t) == 1 else t
             continue
         items.append(t)
@@ -207,15 +210,21 @@ KEY_NAMES = {
 MODS = {"^": "Ctrl", "+": "Shift", "%": "Alt"}
 
 
-def _key_name(k: str) -> str:
+def _chord(mods: list[str], k: str) -> str:
+    """One key with its modifiers in words. SendKeys presses Shift for a capital letter, so 'A' is
+    "Shift+A" and 'a' is "A"."""
     if k == " ":
-        return "Space"
-    return k.upper() if len(k) == 1 and k.isalpha() else k
+        k = "Space"
+    elif len(k) == 1 and k.isalpha():
+        if k.isupper() and "Shift" not in mods:
+            mods = mods + ["Shift"]
+        k = k.upper()
+    return "+".join(mods + [k])
 
 
-def keys_in_words(sendkeys: str) -> str:
-    """SendKeys notation in words: '^+a' is "Ctrl+Shift+A", '{TAB 3}' is "Tab 3 times", '%{F4}' is
-    "Alt+F4". Plain text with no keys in it is shown as typed: 'abc' is 'Type "abc"'."""
+def _parse_keys(sendkeys: str) -> tuple[list[str], str | None]:
+    """SendKeys notation as a list of chords in words, plus the text it types when it's nothing but
+    plain characters (else None)."""
     chords: list[str] = []
     plain: list[str] = []
     all_plain = True
@@ -231,7 +240,7 @@ def keys_in_words(sendkeys: str) -> str:
         if c == "(" and mods:   # +(ab): Shift held for both
             j = sendkeys.find(")", i)
             j = n if j < 0 else j
-            chords += ["+".join(mods + [_key_name(ch)]) for ch in sendkeys[i + 1:j]]
+            chords += [_chord(mods, ch) for ch in sendkeys[i + 1:j]]
             mods = []
             i = j + 1
             continue
@@ -242,16 +251,16 @@ def keys_in_words(sendkeys: str) -> str:
             m = re.fullmatch(r"(\S+) (\d+)", body)
             name, count = (m.group(1), int(m.group(2))) if m else (body, 1)
             if len(name) == 1:
-                word = _key_name(name)
+                word = _chord(mods, name)
                 if mods or count > 1:
                     all_plain = False
                 else:
                     plain.append(name)
             else:
-                word = KEY_NAMES.get(name.upper()) or (
-                    name.upper() if re.fullmatch(r"[Ff]\d{1,2}", name) else name.title())
+                word = "+".join(mods + [KEY_NAMES.get(name.upper()) or (
+                    name.upper() if re.fullmatch(r"[Ff]\d{1,2}", name) else name.title())])
                 all_plain = False
-            chords.append("+".join(mods + [word]) + (f" {count} times" if count > 1 else ""))
+            chords.append(word + (f" {count} times" if count > 1 else ""))
             mods = []
             i = j + 1
             continue
@@ -259,30 +268,42 @@ def keys_in_words(sendkeys: str) -> str:
             chords.append("+".join(mods + ["Enter"]))
             all_plain = False
         else:
-            chords.append("+".join(mods + [_key_name(c)]))
+            chords.append(_chord(mods, c))
             if not mods:
                 plain.append(c)
         mods = []
         i += 1
-    if all_plain and len(plain) > 1:
-        return f'Type "{"".join(plain)}"'
-    # The same key several times running is said once with a count: "Right Arrow 5 times".
+    return chords, ("".join(plain) if all_plain and len(plain) > 1 else None)
+
+
+def _grouped(chords: list[str]) -> str:
+    """Chords joined with commas, the same one several times running said once with a count:
+    "Right Arrow 5 times"."""
     grouped: list[list] = []
     for ch in chords:
         if grouped and grouped[-1][0] == ch and not ch.endswith(" times"):
             grouped[-1][1] += 1
         else:
             grouped.append([ch, 1])
-    words = [ch if n == 1 else f"{ch} {n} times" for ch, n in grouped]
-    return ", ".join(words) if words else sendkeys
+    return ", ".join(ch if n == 1 else f"{ch} {n} times" for ch, n in grouped)
+
+
+def keys_in_words(sendkeys: str) -> str:
+    """SendKeys notation in words: '^+a' is "Ctrl+Shift+A", '{TAB 3}' is "Tab 3 times", '%{F4}' is
+    "Alt+F4". Plain text with no keys in it is shown as typed: 'abc' is 'Type "abc"'."""
+    chords, typed = _parse_keys(sendkeys)
+    if typed is not None:
+        return f'Type "{typed}"'
+    return _grouped(chords) or sendkeys
 
 
 def step_in_words(op: str, arg: str) -> str:
     """A steps-file step (its op and argument) in words."""
     if op == "k":
         return keys_in_words(arg)
-    if op == "n":
-        return ", ".join("Insert+" + k for k in keys_in_words(arg).split(", "))
+    if op == "n":   # Insert is held for every key, so 'tq' is "Insert+T, Insert+Q", never typing
+        chords, _ = _parse_keys(arg)
+        return _grouped(["Insert+" + ch for ch in chords]) or "Insert"
     if op in ("t", "u"):
         return f'Type "{arg}"'
     if op == "x":
@@ -304,6 +325,8 @@ class Row:
     speech: list[str] = field(default_factory=list)   # one entry per utterance, cleaned
     saw: str = ""             # what the harness saw after it: the window title, the caret line
     expects: list[str] = field(default_factory=list)  # "Passed: says Plan", ...
+    op: str = ""              # the step as the log recorded it, to line it up with the steps file
+    arg: str = ""
 
 
 @dataclass
@@ -318,6 +341,7 @@ class Run:
     other_output: list[str] = field(default_factory=list)
     has_speech_column: bool = True
     has_expectations: bool = False
+    silent: str = "Nothing said"    # an empty speech cell; "Nothing logged" when the log is in doubt
 
 
 STEP_LINE = re.compile(r"^\[(\d+)\] (\S) (.*?)\s+\| title: (.*)$")
@@ -342,8 +366,9 @@ def parse_drive_log(text: str) -> tuple[list[Row], list[str], int | None]:
         if not line.strip():
             continue
         if m := STEP_LINE.match(line):
-            rows.append(Row(int(m.group(1)), step_in_words(m.group(2), m.group(3).strip()),
-                            saw=f"Window: {m.group(4).strip()}"))
+            op, arg = m.group(2), m.group(3).strip()
+            rows.append(Row(int(m.group(1)), step_in_words(op, arg), saw=f"Window: {m.group(4).strip()}",
+                            op=op, arg=arg))
         elif m := FRONT_LINE.match(line):
             rows.append(Row(int(m.group(1)), "Bring the window to the front",
                             saw=f"Window: {m.group(2).strip()}"))
@@ -380,8 +405,15 @@ def expectation_words(e) -> str:
     return text + (f" ({e.why})" if e.why and e.result != "PASS" else "")
 
 
+NO_SPEECH = "NVDA logged nothing during this run; check it's running with --log-level=12"
+
+
 def apply_expectations(run: Run, steps_file: Path) -> None:
-    """Check a steps file's e lines (sr-test's format) against a drive.ps1 log's speech, by line."""
+    """Check a steps file's e lines (sr-test's format) against a drive.ps1 log's speech.
+
+    The log's steps are lined up with the steps file's in order, checking each one's op and keys, as
+    srcheck.align does for clips: matching by order lets expectations and comments be added after
+    the run, and a changed key is reported rather than guessed at."""
     import srcheck
     try:
         steps = srcheck.parse_steps(steps_file)
@@ -390,27 +422,45 @@ def apply_expectations(run: Run, steps_file: Path) -> None:
         return
     if not any(s.expects for s in steps):
         return
-
-    def row_for(st):
-        if st.line == 0:
-            return next((r for r in run.rows if r.line is None), None)
-        return next((r for r in run.rows if r.line == st.line), None)
-
-    for st in steps:
-        row = row_for(st)
-        if row is not None:
+    logged = [r for r in run.rows if r.op in srcheck.LOGGED]
+    if len(logged) > len(steps) - 1:
+        run.problems.append(f"The log has {len(logged)} steps but the steps file now has {len(steps) - 1}: "
+                            "it changed after the run, so its expectations weren't checked.")
+        return
+    pairs: dict[int, Row] = {}
+    for i, row in enumerate(logged):
+        st = steps[i + 1]
+        if (st.op, st.arg) != (row.op, row.arg):
+            run.problems.append(f"Step {i + 1} (line {st.line}, '{st.label}') was run as '{row.op} {row.arg}': "
+                                "the steps file changed after the run, so its expectations weren't checked.")
+            return
+        pairs[i + 1] = row
+    before = next((r for r in run.rows if r.line is None), None)
+    if before is not None:
+        pairs[0] = before
+    steps[0].start = 0.0
+    for i, st in enumerate(steps):
+        if i in pairs:
             st.start = 0.0
-            st.speech = [(0.0, s) for s in row.speech]
-        elif st.line == 0:
-            st.start = 0.0      # nothing was said before the first key
-    srcheck.check(steps, exact=True)
-    for st in steps:
-        row = row_for(st)
+            st.speech = [(0.0, s) for s in pairs[i].speech]
+    untrusted = ""
+    if run.screen_reader.upper() != "NVDA":
+        untrusted = (f"this was a {run.screen_reader} run, and the log holds only NVDA's speech, so its "
+                     "expectations can't be checked here")
+    elif not any(r.speech for r in run.rows):
+        untrusted = NO_SPEECH
+    srcheck.check(steps, exact=True, untrusted=untrusted)
+    if untrusted:
+        run.problems.append(f"The expectations are flagged, not checked: {untrusted}.")
+    for i, st in enumerate(steps):
         for e in st.expects:
-            if row is None:
+            if i in pairs:
+                pairs[i].expects.append(expectation_words(e))
+            elif i:
                 run.problems.append(f"Line {e.line}'s expectation isn't in the log: {expectation_words(e)}.")
             else:
-                row.expects.append(expectation_words(e))
+                run.problems.append(f"Line {e.line}'s expectation is for speech before the first key: "
+                                    f"{expectation_words(e)}.")
     run.has_expectations = True
 
 
@@ -418,7 +468,7 @@ def read_clip(run: Run, steps_file: Path | None, keys_file: Path, speech_file: P
     """An sr-test clip, matched to its steps file the way srcheck.py does it."""
     import srcheck
     from speechlog import read_speech
-    if steps_file is None or not steps_file.exists():
+    if steps_file is None or not steps_file.is_file():
         run.problems.append("The clip has no steps file, so its keys can't be matched to speech.")
         return
     try:
@@ -428,12 +478,20 @@ def read_clip(run: Run, steps_file: Path | None, keys_file: Path, speech_file: P
     except SystemExit as e:
         run.problems.append(str(e))
         return
-    exact = speech_file.exists()
+    exact = speech_file.is_file()
     if not exact:
         run.problems.append("This clip has no NVDA speech file. A Narrator clip's speech is in "
                             "srcheck.py's report, from a Whisper transcript.")
-    srcheck.assign(steps, end, read_speech(speech_file) if exact else [])
-    srcheck.check(steps, exact=exact)
+    speech = read_speech(speech_file) if exact else []
+    srcheck.assign(steps, end, speech)
+    # As srcheck.main does: an NVDA clip with no speech at all means NVDA wasn't logging, not that
+    # the app was silent, so don't let "says nothing" and "doesn't say" pass on it.
+    untrusted = NO_SPEECH if exact and not speech and any(s.expects for s in steps) else ""
+    if exact and not speech:
+        run.silent = "Nothing logged"
+        run.problems.append(f"{NO_SPEECH}. The empty cells below are unknown, not silence."
+                            + (" Every expectation is flagged." if untrusted else ""))
+    srcheck.check(steps, exact=exact, untrusted=untrusted)
     for st in steps:
         if st.line == 0 and not st.speech and not st.expects:
             continue
@@ -447,36 +505,52 @@ def read_clip(run: Run, steps_file: Path | None, keys_file: Path, speech_file: P
 
 def load_run(folder: Path, spec: dict) -> Run:
     """A run from its files: steps, log, jaws, or clip (an sr-test clip's path without .keys.txt)."""
+    bad: list[str] = []
+
     def path(key):
         v = spec.get(key)
-        return resolve(folder, v) if v else None
+        if v in (None, ""):
+            return None
+        if not isinstance(v, str):
+            bad.append(f'"{key}" should be a path in quotes, not {json.dumps(v)}, so it was left out.')
+            return None
+        return resolve(folder, v)
     steps, log, jaws, clip = path("steps"), path("log"), path("jaws"), path("clip")
-    reader = str(spec.get("screen_reader") or ("JAWS" if jaws else "NVDA"))
-    name = Path(spec.get("steps") or spec.get("log") or spec.get("jaws") or spec.get("clip") or "run").name
+    name = next((p.name for p in (steps, log, jaws, clip) if p), "run")
     name = re.sub(r"(\.jaws)?\.(txt|steps)$", "", name)
+    # drive.ps1 logs only NVDA's speech, so a run is JAWS's when it has a Speech History or is named j-<id>.
+    reader = str(spec.get("screen_reader") or ("JAWS" if jaws or name.startswith("j-") else "NVDA"))
     run = Run(str(spec.get("label") or name), reader)
+    run.problems += bad
     if steps:
         run.files.append(("steps file", steps))
     if clip:
         keys_file = clip.with_name(clip.name + ".keys.txt")
         speech_file = clip.with_name(clip.name + ".speech.txt")
         run.files += [("key log", keys_file), ("NVDA speech", speech_file)]
-        if keys_file.exists():
+        if keys_file.is_file():
             read_clip(run, steps, keys_file, speech_file)
         else:
             run.problems.append(f"The clip's key log, {keys_file.name}, is missing.")
     if log:
-        run.files.append(("NVDA log" if reader.upper() == "NVDA" and not jaws else "key log", log))
-        if log.exists():
+        nvda = reader.upper() == "NVDA" and not jaws
+        run.files.append(("NVDA log" if nvda else "key log", log))
+        if log.is_file():
             run.rows, run.other_output, code = parse_drive_log(read_text(log))
             if code not in (None, 0):
                 run.problems.append(f"The run ended with exit code {code}.")
-            if steps and steps.exists():
+            if nvda and any(r.op for r in run.rows) and not any(r.speech for r in run.rows):
+                # As srcheck does for clips: no speech at all usually means NVDA wasn't logging.
+                run.silent = "Nothing logged"
+                run.problems.append(f"{NO_SPEECH}. Either none of these keys made NVDA speak, or NVDA "
+                                    "wasn't logging, so the empty cells below are unknown, not silence. "
+                                    "The window column still shows what happened.")
+            if steps and steps.is_file():
                 apply_expectations(run, steps)
         else:
             run.problems.append(f"The log, {log.name}, is missing.")
     elif steps and not clip:
-        if steps.exists():
+        if steps.is_file():
             run.rows = steps_rows(steps)
             run.problems.append("There's no log for this run: the keys below come from the steps file, "
                                 "and nothing was captured.")
@@ -484,7 +558,7 @@ def load_run(folder: Path, spec: dict) -> Run:
             run.problems.append(f"The steps file, {steps.name}, is missing.")
     if jaws:
         run.files.append(("JAWS Speech History", jaws))
-        if jaws.exists():
+        if jaws.is_file():
             text = read_text(jaws)
             run.jaws_header, run.jaws_lines = clean_jaws(text)
             run.other_output += [ln for ln in text.splitlines()
@@ -502,7 +576,7 @@ def load_run(folder: Path, spec: dict) -> Run:
                     run.jaws_lines = None
         else:
             run.problems.append(f"The JAWS Speech History, {jaws.name}, is missing.")
-    run.has_speech_column = any(r.speech for r in run.rows) or (reader.upper() != "JAWS" and not jaws)
+    run.has_speech_column = any(r.speech for r in run.rows) or (reader.upper() == "NVDA" and not jaws)
     return run
 
 
@@ -540,9 +614,21 @@ def msaa_states(hexstate: str) -> str:
     return f"{', '.join(words) or 'none'} ({hexstate})"
 
 
+# States that change with where focus and the mouse happen to be, not with what the app exposes:
+# two captures taken a moment apart differ in them as a matter of course.
+VOLATILE = 0x4 | 0x80 | 0x10000   # focused, hot tracked, offscreen
+
+
 @dataclass
 class Control:
-    values: dict[str, str]
+    values: dict[str, str]     # a property that wasn't captured at all is absent, not ""
+    state: int | None = None   # the MSAA state bits
+
+    @property
+    def key(self) -> tuple:
+        """What identifies the control in both captures, wherever it comes in the list."""
+        v = self.values
+        return (v.get("Class"), v.get("UIA control type"), v.get("UIA name"), v.get("MSAA name"))
 
     @property
     def label(self) -> str:
@@ -566,12 +652,17 @@ def parse_control(rec: str) -> Control:
     v = {"UIA control type": m.group(1), "UIA name": m.group(2), "Class": m.group(3),
          "UIA read-only": m.group(4), "UIA value": m.group(5).strip(), "UIA help": m.group(6)}
     msaa = m.group(7).strip()
+    state = None
     if mm := MSAA.match(msaa):
         v.update({"MSAA role": mm.group(1), "MSAA name": mm.group(2), "MSAA value": mm.group(3).strip(),
                   "MSAA states": msaa_states(mm.group(4)), "MSAA description": mm.group(5)})
+        try:
+            state = int(mm.group(4), 16)
+        except ValueError:
+            pass
     else:
-        v["MSAA role"] = msaa
-    return Control(v)
+        v["MSAA role"] = msaa    # "no MSAA" or "(no hwnd)": the other MSAA properties weren't read
+    return Control(v, state)
 
 
 def parse_props(text: str) -> list[PropSection]:
@@ -587,9 +678,14 @@ def parse_props(text: str) -> list[PropSection]:
 
     for raw in text.splitlines():
         line = raw.rstrip("\r")
-        if EXIT_LINE.match(line):
+        if current is not None and len(current) < 64 and not COMPLETE.search("\n".join(current)):
+            # The rest of a value that ran over a line, even one that looks like a separator
+            # ("---" in a markdown plan) or a new record. props.ps1 cuts values at 60 characters,
+            # so a record that's still open after that many lines is broken, not long.
+            current.append(line)
+        elif EXIT_LINE.match(line):
             continue
-        if line.startswith("ControlType."):
+        elif line.startswith("ControlType."):
             flush()
             current = [line]
         elif m := SEPARATOR.match(line):
@@ -599,8 +695,6 @@ def parse_props(text: str) -> list[PropSection]:
                 sections.append(PropSection(m.group(1)))
             else:
                 s.title = m.group(1)
-        elif current is not None and not COMPLETE.search("\n".join(current)):
-            current.append(line)      # the rest of a value that ran over a line
         elif line.strip():
             flush()
             sections[-1].notes.append(line.strip())
@@ -609,7 +703,10 @@ def parse_props(text: str) -> list[PropSection]:
 
 
 def compare_props(without: list[PropSection], with_sr: list[PropSection]) -> list[tuple[str, str, str, str]]:
-    """Every difference between two captures, as (control, property, without, with)."""
+    """Every difference between two captures, as (control, property, without, with).
+
+    Controls are matched by class, type and names, not by position, so one extra control doesn't
+    shift every later one. The volatile state bits (VOLATILE) are left out."""
     diffs = []
     for i in range(max(len(without), len(with_sr))):
         a = without[i] if i < len(without) else None
@@ -619,17 +716,25 @@ def compare_props(without: list[PropSection], with_sr: list[PropSection]) -> lis
             diffs.append((where, "the whole window", "captured" if a else "not captured",
                           "captured" if b else "not captured"))
             continue
-        for j in range(max(len(a.controls), len(b.controls))):
-            ca = a.controls[j] if j < len(a.controls) else None
-            cb = b.controls[j] if j < len(b.controls) else None
-            if ca is None or cb is None:
-                diffs.append((f"{where}: {(ca or cb).label}", "the whole control",
-                              "present" if ca else "absent", "present" if cb else "absent"))
+        waiting: dict[tuple, list[Control]] = {}
+        for cb in b.controls:
+            waiting.setdefault(cb.key, []).append(cb)
+        for ca in a.controls:
+            match = waiting.get(ca.key)
+            if not match:
+                diffs.append((f"{where}: {ca.label}", "the whole control", "present", "absent"))
                 continue
+            cb = match.pop(0)
             for col in PROP_COLUMNS:
-                va, vb = ca.values.get(col, ""), cb.values.get(col, "")
+                va, vb = ca.values.get(col), cb.values.get(col)
+                if col == "MSAA states" and ca.state is not None and cb.state is not None:
+                    if ca.state & ~VOLATILE == cb.state & ~VOLATILE:
+                        continue
                 if va != vb:
-                    diffs.append((f"{where}: {ca.label}", col, va, vb))
+                    diffs.append((f"{where}: {ca.label}", col, va if va is not None else "not captured",
+                                  vb if vb is not None else "not captured"))
+        for left in waiting.values():
+            diffs += [(f"{where}: {cb.label}", "the whole control", "absent", "present") for cb in left]
     return diffs
 
 
@@ -672,6 +777,7 @@ class RunInfo:
     loose_props: list[Props] = field(default_factory=list)
     other_files: list[Path] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    folder: Path | None = None     # the run folder, which needn't be where the page goes
 
 
 def resolve(folder: Path, rel: str) -> Path:
@@ -679,35 +785,66 @@ def resolve(folder: Path, rel: str) -> Path:
     return p if p.is_absolute() else folder / p
 
 
+def _text(v) -> str:
+    """A checks.json text field: a string, or a number written without quotes."""
+    if v is None:
+        return ""
+    return v if isinstance(v, str) else json.dumps(v)
+
+
+def _items(obj: dict, key: str, kind, where: str, problems: list[str]) -> list:
+    """obj[key] as a list of `kind`, with a problem for anything else instead of guessing."""
+    v = obj.get(key)
+    if v in (None, "", []):
+        return []
+    if not isinstance(v, list):
+        problems.append(f'{where}: "{key}" should be a list in square brackets, not {json.dumps(v)}, '
+                        "so it was left out.")
+        return []
+    good = [x for x in v if isinstance(x, kind)]
+    if len(good) < len(v):
+        what = "an object in braces" if kind is dict else "a string in quotes"
+        problems.append(f'{where}: {len(v) - len(good)} of the entries in "{key}" aren\'t {what}, '
+                        "so they were left out.")
+    return good
+
+
 def from_manifest(folder: Path, data) -> RunInfo:
     if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
         raise SystemExit('checks.json needs an object with a "checks" list.\n\n' + MANIFEST)
-    srs = data.get("screen_readers") or []
-    info = RunInfo(str(data.get("title") or folder.name), str(data.get("build") or ""),
-                   str(data.get("date") or ""), str(data.get("vm") or ""),
-                   [srs] if isinstance(srs, str) else [str(s) for s in srs],
-                   str(data.get("notes") or ""), manifest=True)
+    info = RunInfo(_text(data.get("title")) or folder.name, _text(data.get("build")), _text(data.get("date")),
+                   _text(data.get("vm")), notes=_text(data.get("notes")), manifest=True)
+    srs = data.get("screen_readers")
+    if isinstance(srs, str):
+        info.screen_readers = [srs]
+    else:
+        info.screen_readers = _items(data, "screen_readers", str, "checks.json", info.problems)
     seen: set[str] = set()
     for n, c in enumerate(data["checks"], start=1):
         if not isinstance(c, dict):
             info.problems.append(f"Check {n} in checks.json isn't an object, so it was left out.")
             continue
-        cid = str(c.get("id") or f"check-{n}")
+        cid = _text(c.get("id")) or f"check-{n}"
         if cid in seen:
             info.problems.append(f"Two checks have the id {cid}; the second is shown as {cid}-{n}.")
             cid = f"{cid}-{n}"
         seen.add(cid)
-        check = Check(cid, str(c.get("title") or cid), normalise_verdict(c.get("verdict")),
-                      str(c.get("guide") or ""), str(c.get("guide_step") or ""), str(c.get("did") or ""),
-                      str(c.get("expected") or ""), str(c.get("notes") or ""))
-        check.runs = [load_run(folder, r) for r in c.get("runs") or [] if isinstance(r, dict)]
-        check.native = [load_run(folder, r) for r in c.get("native") or [] if isinstance(r, dict)]
-        for pr in c.get("properties") or []:
-            if isinstance(pr, dict):
-                w, j = pr.get("without"), pr.get("with_jaws") or pr.get("with")
-                check.props.append(Props(str(pr.get("label") or ""), resolve(folder, w) if w else None,
-                                         resolve(folder, j) if j else None))
-        check.files = [resolve(folder, f) for f in c.get("files") or [] if isinstance(f, str)]
+        where = f"Check {cid} in checks.json"
+        check = Check(cid, _text(c.get("title")) or cid, normalise_verdict(c.get("verdict")),
+                      _text(c.get("guide")), _text(c.get("guide_step")), _text(c.get("did")),
+                      _text(c.get("expected")), _text(c.get("notes")))
+        check.runs = [load_run(folder, r) for r in _items(c, "runs", dict, where, info.problems)]
+        check.native = [load_run(folder, r) for r in _items(c, "native", dict, where, info.problems)]
+        for pr in _items(c, "properties", dict, where, info.problems):
+            paths = []
+            for key in ("without", "with_jaws" if pr.get("with_jaws") is not None else "with"):
+                v = pr.get(key)
+                if v not in (None, "") and not isinstance(v, str):
+                    info.problems.append(f'{where}: "{key}" should be a path in quotes, not {json.dumps(v)}.')
+                    v = None
+                paths.append(resolve(folder, v) if v else None)
+            check.props.append(Props(_text(pr.get("label")), *paths))
+        check.files = [resolve(folder, f) for f in _items(c, "files", str, where, info.problems)]
         info.checks.append(check)
     return info
 
@@ -754,7 +891,7 @@ def by_names(folder: Path) -> RunInfo:
             check.runs.append(run)
             used |= {p.resolve() for _, p in run.files}
         report = out_dir / f"{base}-check.md"
-        if report.exists():
+        if report.is_file():
             check.files.append(report)
             used.add(report.resolve())
         info.checks.append(check)
@@ -764,7 +901,7 @@ def by_names(folder: Path) -> RunInfo:
     for p in props:
         if m := re.fullmatch(r"props-(?:(.*)-)?nosr\.txt", p.name):
             partner = out_dir / (f"props-{m.group(1)}-jaws.txt" if m.group(1) else "props-jaws.txt")
-            info.loose_props.append(Props(m.group(1) or "", p, partner if partner.exists() else None))
+            info.loose_props.append(Props(m.group(1) or "", p, partner if partner.is_file() else None))
             taken |= {p, partner}
     for p in props:
         if p not in taken:
@@ -783,13 +920,16 @@ def by_names(folder: Path) -> RunInfo:
 
 def load(folder: Path) -> RunInfo:
     manifest = folder / "checks.json"
-    if manifest.exists():
+    if manifest.is_file():
         try:
             data = json.loads(read_text(manifest))
         except json.JSONDecodeError as e:
             raise SystemExit(f"{manifest} isn't valid JSON: {e}")
-        return from_manifest(folder, data)
-    return by_names(folder)
+        info = from_manifest(folder, data)
+    else:
+        info = by_names(folder)
+    info.folder = folder
+    return info
 
 
 # ---------------------------------------------------------------------------------------------
@@ -853,19 +993,17 @@ caption { text-align: left; font-weight: bold; padding: .25rem 0; }
 th, td { border: 1px solid #888; padding: .25rem .5rem; text-align: left; vertical-align: top; }
 thead th { background: #eee; }
 @media (prefers-color-scheme: dark) { thead th { background: #333; } }
-.lines span { display: block; }
 .callout { border: 2px solid currentColor; padding: .5rem 1rem; }
 pre { white-space: pre-wrap; }
 """
 
 
 def lines_cell(items: list[str], empty: str) -> str:
-    """A table cell with one line per item, or `empty` in words when there are none."""
+    """A table cell with one line per item, or `empty` in words when there are none. The lines are
+    split by real line breaks, so find, copy and reading the cell keep them apart."""
     if not items:
         return f"<td>{esc(empty)}</td>"
-    if len(items) == 1:
-        return f"<td>{esc(items[0])}</td>"
-    return '<td class="lines">' + "".join(f"<span>{esc(u)}</span>" for u in items) + "</td>"
+    return "<td>" + "<br>".join(esc(u) for u in items) + "</td>"
 
 
 def render_run(run: Run, level: int, where: str) -> str:
@@ -879,10 +1017,9 @@ def render_run(run: Run, level: int, where: str) -> str:
     out.append(f"<p>{esc(', '.join(facts))}.</p>")
     out += [problem(p) for p in run.problems]
     if run.rows:
-        speaker = "NVDA" if run.screen_reader.upper() == "JAWS" else run.screen_reader
         cols = ["Key"]
         if run.has_speech_column:
-            cols.append(f"{speaker} said")
+            cols.append("NVDA said")   # drive.ps1 and clip.ps1 speech is always NVDA's log
         if run.has_expectations:
             cols.append("Expected")
         has_saw = any(r.saw for r in run.rows)
@@ -895,7 +1032,7 @@ def render_run(run: Run, level: int, where: str) -> str:
         for r in run.rows:
             cells = [f'<th scope="row">{esc(r.key)}</th>']
             if run.has_speech_column:
-                cells.append(lines_cell(r.speech, "Nothing said"))
+                cells.append(lines_cell(r.speech, run.silent))
             if run.has_expectations:
                 cells.append(lines_cell(r.expects, "None"))
             if has_saw:
@@ -918,6 +1055,11 @@ def render_run(run: Run, level: int, where: str) -> str:
     return "\n".join(out)
 
 
+def shown_value(v: str | None) -> str:
+    """A property in words: "not captured" when it was never read, "empty" when it was read and empty."""
+    return "not captured" if v is None else (v or "empty")
+
+
 def props_table(section: PropSection, caption: str) -> str:
     out = [f"<p>{esc(note)}</p>" for note in section.notes]
     if section.controls:
@@ -925,7 +1067,7 @@ def props_table(section: PropSection, caption: str) -> str:
                    + "".join(f'<th scope="col">{esc(c)}</th>' for c in PROP_COLUMNS) + "</tr></thead><tbody>")
         for c in section.controls:
             out.append(f'<tr><th scope="row">{esc(c.label)}</th>'
-                       + "".join(f"<td>{esc(c.values.get(col, '') or 'empty')}</td>" for col in PROP_COLUMNS)
+                       + "".join(f"<td>{esc(shown_value(c.values.get(col)))}</td>" for col in PROP_COLUMNS)
                        + "</tr>")
         out.append("</tbody></table>")
     return "\n".join(out)
@@ -933,30 +1075,33 @@ def props_table(section: PropSection, caption: str) -> str:
 
 def render_props(pr: Props, level: int, where: str) -> str:
     """Properties without a screen reader and with JAWS, with any difference first."""
-    h, hh = f"h{level}", f"h{min(level + 1, 6)}"
+    # With a label, it's the heading at `level` and each window goes under it; without one, the
+    # windows' headings take `level` themselves, so no level is skipped.
+    h, hh = f"h{level}", f"h{min(level + 1, 6) if pr.label else level}"
     out = [f"<{h}>{esc(pr.label)}</{h}>"] if pr.label else []
-    without = parse_props(read_text(pr.without)) if pr.without and pr.without.exists() else None
-    with_sr = parse_props(read_text(pr.with_jaws)) if pr.with_jaws and pr.with_jaws.exists() else None
+    without = parse_props(read_text(pr.without)) if pr.without and pr.without.is_file() else None
+    with_sr = parse_props(read_text(pr.with_jaws)) if pr.with_jaws and pr.with_jaws.is_file() else None
     for p, what in ((pr.without, "without a screen reader"), (pr.with_jaws, "with JAWS running")):
-        if p and not p.exists():
+        if p and not p.is_file():
             out.append(problem(f"The properties {what}, {p.name}, are missing."))
     diffs = compare_props(without, with_sr) if without is not None and with_sr is not None else None
     if diffs:
         out.append(f'<p class="callout"><strong>Different with JAWS running:</strong> {len(diffs)} '
-                   f"difference{'s' if len(diffs) != 1 else ''}. The app exposes something else while a "
-                   "screen reader runs, so it is detecting one.</p>")
+                   f"difference{'s' if len(diffs) != 1 else ''}. Check whether the app is detecting a screen "
+                   "reader. Focused, hot tracked and offscreen are left out, since they change from one "
+                   "moment to the next.</p>")
         out.append(f"<table><caption>{esc(where)}: what changed with JAWS running</caption><thead><tr>"
                    '<th scope="col">Control</th><th scope="col">Property</th>'
                    '<th scope="col">Without a screen reader</th><th scope="col">With JAWS running</th>'
                    "</tr></thead><tbody>")
         for ctl, prop, a, b in diffs:
             out.append(f'<tr><th scope="row">{esc(ctl)}</th><td>{esc(prop)}</td>'
-                       f"<td>{esc(a or 'empty')}</td><td>{esc(b or 'empty')}</td></tr>")
+                       f"<td>{esc(shown_value(a))}</td><td>{esc(shown_value(b))}</td></tr>")
         out.append("</tbody></table>")
     elif diffs is not None:
         n = sum(len(s.controls) for s in without)
         out.append(f'<p class="callout"><strong>The same with JAWS running and without it</strong> '
-                   f"({n} control{'s' if n != 1 else ''}), so the app isn't detecting a screen reader. "
+                   f"({n} control{'s' if n != 1 else ''}), leaving out focused, hot tracked and offscreen. "
                    "The tables show the capture without a screen reader.</p>")
     elif without is not None or with_sr is not None:
         out.append("<p>Captured only " + ("without a screen reader" if without is not None else "with JAWS running")
@@ -983,8 +1128,8 @@ def file_list(items: list[tuple[str, Path]], page_dir: Path) -> str:
             shown = p.resolve().relative_to(page_dir.resolve()).as_posix()
         except ValueError:
             shown = str(p)
-        if p.exists():
-            lis.append(f'<li><a href="{esc(href(page_dir, p))}">{esc(shown)}</a> ({esc(what)})</li>')
+        if p.is_file():   # the description inside the link, so a links list says what each one is
+            lis.append(f'<li><a href="{esc(href(page_dir, p))}">{esc(shown)} ({esc(what)})</a></li>')
         else:
             lis.append(f"<li>{esc(shown)} ({esc(what)}, missing)</li>")
     return "<ul>" + "".join(lis) + "</ul>" if lis else "<p>None.</p>"
@@ -1009,7 +1154,7 @@ def render(info: RunInfo, page_dir: Path) -> str:
 
     out.append('<h2 id="summary">Summary</h2>')
     facts = [("Build", info.build), ("Date", info.date), ("VM", info.vm),
-             ("Screen readers", ", ".join(info.screen_readers)), ("Run folder", str(page_dir))]
+             ("Screen readers", ", ".join(info.screen_readers)), ("Run folder", str(info.folder or page_dir))]
     out.append("<ul>" + "".join(f"<li><strong>{esc(k)}:</strong> {esc(v or 'not recorded')}</li>"
                                 for k, v in facts) + "</ul>")
     if not info.manifest:
@@ -1094,6 +1239,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     info = load(folder)
     out = (args.out or folder / "results.html").resolve()
+    if not out.parent.is_dir():
+        print(f"No such folder for the page: {out.parent}", file=sys.stderr)
+        return 2
     out.write_text(render(info, out.parent), encoding="utf-8")
     counts = count_verdicts(info)
     summary = ", ".join(f"{n} {verdict_words(v).lower()}" for v, n in counts.items())

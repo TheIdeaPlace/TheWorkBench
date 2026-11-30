@@ -74,8 +74,13 @@ ControlType.Pane | UIA name=[OK] class=Button readonly= value=[] help=[] | MSAA 
 """
 
 
+_TEMP: list[tempfile.TemporaryDirectory] = []   # removed when the tests finish
+
+
 def _folder(files: dict[str, str]) -> Path:
-    d = Path(tempfile.mkdtemp())
+    t = tempfile.TemporaryDirectory()
+    _TEMP.append(t)
+    d = Path(t.name)
     for rel, text in files.items():
         p = d / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -378,7 +383,10 @@ def test_page_structure():
     page = Page(text)
     assert page.lang == "en" and page.scripts == 0
     assert [t for t, _, _ in page.headings].count("h1") == 1
-    checks = [(i, t) for tag, i, t in page.headings if tag == "h2" and i.startswith("check-")]
+    # no heading level is skipped on the way down (the properties entry here has no label)
+    levels = [int(t[1]) for t, _, _ in page.headings]
+    assert levels[0] == 1 and all(b <= a + 1 for a, b in zip(levels, levels[1:])), levels
+    checks =[(i, t) for tag, i, t in page.headings if tag == "h2" and i.startswith("check-")]
     assert len(checks) == 2 and checks[0][1] == "Plan dialog Enter. Failed."
     assert checks[1][1] == "Same id <twice> & escaped. Passed."
     assert checks[0][0] != checks[1][0]
@@ -426,6 +434,149 @@ def test_missing_files_are_said_not_linked():
     text = rv.render(rv.load(d), d)
     assert "The log, gone.txt, is missing." in text and "The JAWS Speech History, gone.jaws.txt, is missing." in text
     assert 'href="out/gone.txt"' not in text and "out/gone.txt (gone, key log, missing)" in text
+
+
+# --- review fixes (#254) ------------------------------------------------------------------------
+
+SILENT_LOG = "Exit code 0\n[1] k {ESC}  | title: App\n[3] k {TAB}  | title: App\n"
+
+
+def test_no_speech_at_all_flags_expectations_and_cells():
+    d = _folder({"steps/x.steps": "k {ESC}\ne0\nk {TAB}\ne! Approve\n", "out/x.txt": SILENT_LOG})
+    run = rv.load_run(d, {"steps": "steps/x.steps", "log": "out/x.txt"})
+    assert run.silent == "Nothing logged"
+    assert any("NVDA logged nothing" in p for p in run.problems), run.problems
+    assert all(e.startswith("Flagged") for r in run.rows for e in r.expects), [r.expects for r in run.rows]
+    text = rv.render_run(run, 4, "x")
+    assert "Nothing said" not in text and "Nothing logged" in text
+
+
+def test_jaws_run_expectations_are_flagged():
+    d = _folder({"steps/j-x.steps": JAWS_STEPS.replace("k %d\n", "k %d\ne0\n"), "out/j-x.txt": JAWS_KEYS,
+                 "out/j-x.jaws.txt": JAWS_HISTORY})
+    run = rv.load_run(d, {"steps": "steps/j-x.steps", "log": "out/j-x.txt", "jaws": "out/j-x.jaws.txt"})
+    assert run.screen_reader == "JAWS"
+    assert run.rows[-1].expects and run.rows[-1].expects[0].startswith("Flagged"), run.rows[-1].expects
+    assert any("log holds only NVDA's speech" in p for p in run.problems), run.problems
+
+
+def test_expectations_line_up_by_order_not_line_number():
+    log = ("Exit code 0\n[1] k a  | title: App\n      said: 'Alpha'\n"
+           "[2] k b  | title: App\n      said: 'Bravo'\n")
+    # A comment and an expectation added after the run move every line down.
+    d = _folder({"steps/x.steps": "# added after the run\nk a\ne Bravo\nk b\ne Bravo\n", "out/x.txt": log})
+    run = rv.load_run(d, {"steps": "steps/x.steps", "log": "out/x.txt"})
+    assert run.rows[0].expects == ["Failed: says Bravo (not said)"], run.rows[0].expects
+    assert run.rows[1].expects == ["Passed: says Bravo"], run.rows[1].expects
+    # A changed key is reported, not guessed at.
+    d = _folder({"steps/x.steps": "k a\ne Alpha\nk c\n", "out/x.txt": log})
+    run = rv.load_run(d, {"steps": "steps/x.steps", "log": "out/x.txt"})
+    assert not any(r.expects for r in run.rows)
+    assert any("changed after the run" in p for p in run.problems), run.problems
+
+
+def test_j_run_without_history_is_jaws():
+    d = _folder({"out/j-x.txt": JAWS_KEYS})
+    run = rv.load_run(d, {"log": "out/j-x.txt"})
+    assert run.screen_reader == "JAWS" and not run.has_speech_column
+
+
+def test_property_comparison_matches_controls_and_ignores_volatile_states():
+    sections = rv.parse_props(PROPS)
+    inserted = rv.parse_props(PROPS.replace(
+        "ControlType.Pane | UIA name=[code-reviewer]",
+        "ControlType.Pane | UIA name=[Extra] class=Static readonly= value=[] help=[] | MSAA role=text "
+        "name=[Extra] value=[] state=0x40 desc=[]\nControlType.Pane | UIA name=[code-reviewer]"))
+    assert rv.compare_props(sections, inserted) == [
+        ("window 1: Extra, text", "the whole control", "absent", "present")]
+    focus_only = rv.parse_props(PROPS.replace("state=0x100400", "state=0x100404"))
+    assert rv.compare_props(sections, focus_only) == []
+    page = rv.render_props(rv.Props("", None, None), 4, "x")
+    assert page == ""
+
+
+def test_property_values_not_captured_and_dashes_in_a_value():
+    text = ("ControlType.Pane | UIA name=[Plan] class=RICHEDIT50W readonly=True value=[## Plan\n---\n"
+            "ControlType.Button more] help=[] | MSAA role=client name=[Plan] value=[] state=0x100000 desc=[]\n"
+            "ControlType.Pane | UIA name=[Grip] class=ScrollBar readonly= value=[] help=[] | no MSAA\n")
+    sections = rv.parse_props(text)
+    assert len(sections) == 1 and len(sections[0].controls) == 2 and not sections[0].notes, sections
+    plan, grip = sections[0].controls
+    assert plan.values["UIA value"] == "## Plan\n---\nControlType.Button more"
+    assert plan.values["MSAA role"] == "client"
+    table = rv.props_table(sections[0], "c")
+    assert "not captured" in table and grip.values.get("MSAA name") is None
+
+
+def test_props_callout_doesnt_conclude():
+    d = _folder({"a.txt": PROPS, "b.txt": PROPS.replace("value=[code-reviewer]", "value=[other]")})
+    text = rv.render_props(rv.Props("", d / "a.txt", d / "b.txt"), 4, "x")
+    assert "Check whether the app is detecting a screen reader" in text
+    assert "so it is detecting one" not in text
+    page = Page("<h3>Properties</h3>" + text)
+    assert [t for t, _, _ in page.headings][:2] == ["h3", "h4"]
+
+
+def test_cleaner_and_keys_edge_cases():
+    assert rv.clean_nvda("'C++', '1'") == ["C++", "1"]
+    assert rv.clean_nvda("'Alt+', 'i'") == ["Alt+", "i"]     # joined only when spelled
+    assert rv.step_in_words("n", "tq") == "Insert+T, Insert+Q"
+    assert rv.step_in_words("n", "{TAB}") == "Insert+Tab"
+    assert rv.keys_in_words("A") == "Shift+A" and rv.keys_in_words("^A") == "Ctrl+Shift+A"
+    assert rv.keys_in_words("{") == "{"
+
+
+def test_out_elsewhere_names_the_run_folder():
+    d = _folder({"steps/s.steps": DRIVE_STEPS, "out/s.txt": DRIVE_LOG})
+    elsewhere = _folder({})
+    assert rv.main([str(d), "--out", str(elsewhere / "page.html"), "--no-open"]) == 0
+    text = (elsewhere / "page.html").read_text(encoding="utf-8")
+    assert f"<strong>Run folder:</strong> {rv.esc(str(d.resolve()))}" in text
+    assert rv.main([str(d), "--out", str(elsewhere / "no" / "page.html"), "--no-open"]) == 2
+
+
+def test_malformed_manifest_entries_are_problems():
+    d = _folder({"checks.json": json.dumps({"screen_readers": 5, "checks": [
+        {"id": "a", "runs": "steps/s.steps", "files": "out/x.txt"},
+        {"id": "b", "runs": [{"steps": "steps", "log": 7}, "not a run"], "properties": [{"without": 3}]},
+    ]}), "steps/keep.txt": ""})
+    info = rv.load(d)
+    assert info.screen_readers == []
+    joined = " ".join(info.problems)
+    assert '"screen_readers" should be a list' in joined
+    assert '"runs" should be a list' in joined and '"files" should be a list' in joined
+    assert "1 of the entries in \"runs\" aren't an object" in joined
+    assert '"without" should be a path' in joined
+    b = info.checks[1]
+    assert any('"log" should be a path' in p for p in b.runs[0].problems)
+    assert any("steps file, steps, is missing" in p for p in b.runs[0].problems), b.runs[0].problems
+    rv.render(info, d)   # and the page still renders
+
+
+def test_cells_and_links():
+    d = _folder({"steps/s.steps": DRIVE_STEPS, "out/s.txt": DRIVE_LOG})
+    info = rv.load(d)
+    text = rv.render(info, d)
+    assert "Claude&#x27;s plan: Fable chat, dialog<br>Plan, edit, multi line, ## Plan" in text
+    assert '<a href="steps/s.steps">steps/s.steps (s, steps file)</a>' in text
+
+
+def test_markup_is_escaped_everywhere():
+    log = ("Exit code 0\n[1] k a  | title: <b>Win</b>\n"
+           "      said: '<script>alert(1)</script>', 'a & b'\n")
+    d = _folder({
+        "checks.json": json.dumps({"title": "<i>t</i>", "notes": "x < y & z", "checks": [
+            {"id": "a", "title": "T <em>", "notes": "<img src=x>",
+             "runs": [{"steps": "steps/s&b #1.steps", "log": "out/s.txt", "jaws": "out/j.jaws.txt"}]}]}),
+        "steps/s&b #1.steps": "k a\n", "out/s.txt": log,
+        "out/j.jaws.txt": "Exit code 0\nhistory lines 2 (new 1); in front after: X\n  > <u>under</u>\n"})
+    text = rv.render(rv.load(d), d)
+    for raw in ("<script>", "<b>Win", "<i>t</i>", "<em>", "<img", "<u>under"):
+        assert raw not in text, raw
+    for escaped in ("&lt;script&gt;alert(1)&lt;/script&gt;, a &amp; b", "&lt;b&gt;Win&lt;/b&gt;",
+                    "x &lt; y &amp; z", "&lt;img src=x&gt;", "<li>&lt;u&gt;under&lt;/u&gt;</li>"):
+        assert escaped in text, escaped
+    assert 'href="steps/s%26b%20%231.steps"' in text
 
 
 if __name__ == "__main__":
