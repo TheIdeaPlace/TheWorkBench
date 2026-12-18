@@ -408,7 +408,7 @@ function Assert-NotOtherSession {
     $last = Format-Duration ((Get-Date) - (Get-LastActivity $Lock))
     $e = New-BusyError ("'$($Lock.vm)' is held for $(Format-Task $Task) by another Claude session that is still open " +
             "(session $($Lock.session)$(Get-HolderPlace $Lock), last used $last ago). Sessions on the same task would share one VM " +
-            "and undo each other's work. Work on another branch or worktree, wait with 'vmtest begin -Wait', or ask the user.")
+            "and undo each other's work. Work on another branch or worktree, give a job meant to run alongside its own name with -Task, wait with 'vmtest begin -Wait', or ask the user.")
     # A 'begin' across PCs must not take this task a second VM on another PC.
     $e.Data['vmtestSameTask'] = $true
     throw $e
@@ -434,7 +434,8 @@ function Assert-NotOtherSession {
 # How long a VM sat idle doesn't count here. 'begin' saves an idle VM's state for its task before
 # taking it, which destroys nothing; that's Test-LockStale's rule, not this one.
 function Get-DestroyVerdict {
-    param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force)
+    # -NoForce: the caller has no -Force to offer, so a refusal doesn't suggest one.
+    param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force, [switch]$NoForce)
     $lock = Get-VmTestLock $VMName
     $answer = { param($ok, $lost, $why) [pscustomobject]@{ Allowed = [bool]$ok; Lock = $lock; Lost = [bool]$lost; Why = $why } }
     if (-not $lock) { return & $answer $true $false '' }
@@ -443,16 +444,19 @@ function Get-DestroyVerdict {
     if ($sameTask -and $sameHolder) { return & $answer $true $false '' }
     $open = Test-HolderOpen $lock
     if ($open -ne $false) {
-        $whose = if ($sameHolder -and $lock.pid) { "this same Claude session, for another of its jobs" }
+        # From the user's own terminal every lock counts as "the same holder", so only a Claude
+        # session hears that the holder is itself.
+        $whose = if ($sameHolder -and $lock.pid -and (Get-CurrentHolder)) { "this same Claude session, for another of its jobs" }
         elseif ($null -eq $open) { "a session that can't be shown to have closed" }
         else { "another Claude session that is still open (session $($lock.session)$(Get-HolderPlace $lock))" }
         return & $answer $false $false ("'$VMName' is held for $(Format-Task $lock) by $whose. " +
-            "Nothing takes a VM from a session that may still be using it, even with -Force. That task should run 'vmtest save' or 'vmtest end' first.")
+            "Nothing takes a VM from a session that may still be using it$(if (-not $NoForce) { ', even with -Force' }). That task should run 'vmtest save' or 'vmtest end' first.")
     }
     if ($sameTask) { return & $answer $true $true '' }
     if (-not $Force) {
-        return & $answer $false $false ("'$VMName' is held for $(Format-Task $lock) by a session that has closed. " +
-            "-Force takes it anyway, and that task's unsaved state on it is lost.")
+        $how = if ($NoForce) { "This never takes a VM a task holds; that task can 'vmtest end' it, or 'vmtest begin' and 'vmtest save' to keep it." }
+        else { "-Force takes it anyway, and that task's unsaved state on it is lost." }
+        return & $answer $false $false "'$VMName' is held for $(Format-Task $lock) by a session that has closed. $how"
     }
     & $answer $true $true ''
 }
@@ -460,8 +464,8 @@ function Get-DestroyVerdict {
 # The same, as a refusal: throws with the reason, else returns the verdict (its Lock and Lost say
 # whose unsaved state the caller is about to lose, for a note).
 function Assert-MayDestroy {
-    param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force, [Parameter(Mandatory)][string]$Action)
-    $v = Get-DestroyVerdict -VMName $VMName -Task $Task -Force:$Force
+    param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force, [switch]$NoForce, [Parameter(Mandatory)][string]$Action)
+    $v = Get-DestroyVerdict -VMName $VMName -Task $Task -Force:$Force -NoForce:$NoForce
     if (-not $v.Allowed) { throw "$Action, so it won't: $($v.Why)" }
     $v
 }
@@ -624,8 +628,12 @@ function Get-NoVMMessage {
     foreach ($l in $elsewhere) {
         $lines += "This session holds '$($l.vm)' for $(Format-Task $l). vmtest takes the task from the folder it runs in ($(Get-CallerFolder)) and -Task; run it from that repo's folder, or pass -Repo and -Branch, and the same -Task."
     }
-    $lines += if ($elsewhere -and -not $Task.Name) { "Don't run 'vmtest begin' here: that would take a second VM. Work meant to run alongside the other gets its own name with -Task." }
-    else { "Run 'vmtest begin$(if ($Task.Name) { " -Task $($Task.Name)" })' first; it carries on from this task's last save, including one made for it after it sat idle." }
+    $lines += if (@($elsewhere | Where-Object { -not $_.task }) -and -not $Task.Name) { "Don't run 'vmtest begin' here: that would take a second VM. Work meant to run alongside the other gets its own name with -Task." }
+    else {
+        "Run 'vmtest begin$(if ($Task.Name) { " -Task $($Task.Name)" })' first; it carries on from this task's last save, including one made for it after it sat idle."
+        # Only named jobs hold VMs here: if this command belongs to one of them, it forgot its name.
+        if ($elsewhere -and -not $Task.Name) { "If this is one of the jobs above, give it the same -Task; work meant to run alongside them gets its own name with -Task." }
+    }
     $lines -join ' '
 }
 
@@ -1108,7 +1116,7 @@ function Invoke-VmTestPreparePool {
             foreach ($n in $todo) {
                 $held = Get-VmTestLock $n
                 if ($held) { $later += "'$n' was taken by $(Format-Task $held) meanwhile, so it wasn't remade."; continue }
-                Remove-PoolClone $n
+                try { Remove-PoolClone $n } catch { $later += "$($_.Exception.Message) It changed after this run first looked, so it wasn't remade."; continue }
                 $go += $n
             }
             $base = $null
@@ -1192,9 +1200,14 @@ function Remove-PoolClone {
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
     $dir = Join-Path (Join-Path (Get-VMHost).VirtualHardDiskPath 'vmtest') $Name
     # No task deletes a pool copy and there's no -Force here, so any task holding it keeps it.
-    Assert-MayDestroy -VMName $Name -Action "Remaking the pool copy '$Name' deletes it" | Out-Null
+    Assert-MayDestroy -VMName $Name -NoForce -Action "Remaking the pool copy '$Name' deletes it" | Out-Null
     if ($vm) {
         if (-not "$($vm.Notes)".StartsWith($script:CloneNote)) { throw "'$Name' wasn't made by vmtest, so it won't be deleted." }
+        # Deleting the VM deletes every checkpoint on it, and a task's checkpoint is often its only
+        # saved state. Checked here, where the deleting happens, under the main lock: a task can
+        # begin and save on a copy between 'prepare -Pool' planning and doing.
+        $saved = @(Use-TestVM $Name { Get-CheckpointNames } | Where-Object { $_ -ne $script:CleanCheckpoint })
+        if ($saved) { throw "'$Name' has saved state ($($saved -join ', ')), so it won't be deleted." }
         if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
         Remove-VM -VM $vm -Force
     }
@@ -1317,7 +1330,9 @@ function Start-TaskOnVM {
         # A session holding a VM for another task has most likely run this from the wrong folder,
         # unless this task has a name: a session running jobs side by side (subagents, say) names
         # each one with -Task, and each gets its own VM.
-        $other = @(Get-SessionLocks | Where-Object { $_.checkpoint -ne $Task.Checkpoint })[0]
+        # Only an unnamed lock counts: VMs the session holds for named jobs (its subagents') are
+        # meant to run alongside, so the session's own unnamed task may still take one.
+        $other = @(Get-SessionLocks | Where-Object { $_.checkpoint -ne $Task.Checkpoint -and -not $_.task })[0]
         # -Force doesn't change this: it only ever means "a closed session's VM may be lost".
         if (-not $mine -and $other -and -not $Task.Name) {
             throw (Get-SecondVMMessage -Other $other -Task $Task)
@@ -1539,13 +1554,15 @@ function Invoke-VmTestEnd {
         $verdict = if ($reset) { Assert-MayDestroy -VMName $reset -Task $task -Force:$Force -Action "'end' puts '$reset' back to Clean" }
         foreach ($name in $had) { if ($name -ne $reset) { Use-TestVM $name { Remove-TestCheckpoint $task.Checkpoint } } }
         $what = if ($had) { "Removed '$($task.Checkpoint)' from $(($had | ForEach-Object { "'$_'" }) -join ' and ')." } else { 'There was no checkpoint for this task.' }
-        if (-not $reset) { Clear-TakenNote $task; return "$what This task held no test VM, so none was reset." }
+        if (-not $reset) { Clear-TakenNote $task; Clear-TaskRecord $task.Checkpoint; return "$what This task held no test VM, so none was reset." }
         $script:CurrentVM = $reset
         Assert-CleanCheckpoint
         Remove-TestCheckpoint $task.Checkpoint
         Restore-TestCheckpoint $script:CleanCheckpoint
         Clear-VmTestLock
         Clear-TakenNote $task
+        # Its checkpoints here are gone, so the record of whose they were goes too.
+        Clear-TaskRecord $task.Checkpoint
         # Another task's state lost gets a note for that task. This task's own VM, from a session
         # that closed, needs none: this task is the one ending.
         $lost = ''
@@ -2354,7 +2371,8 @@ function Start-RoutedBegin {
     # likely run this from the wrong folder. A named task (-Task) is work meant to run alongside.
     if (-not $holder -and -not $Task.Name) {
         foreach ($w in $reachable) {
-            $o = @($w.Where.session)[0]
+            # As on one PC, only a VM held for an unnamed task makes this a second one.
+            $o = @($w.Where.session | Where-Object { $_ -and -not $_.task })[0]
             if ($o) {
                 return & $fail $false ("vmtest begin failed: " + (Get-SecondVMMessage -Other $o -Task $Task -Place " on $(Format-HostLabel $w.Host)" -Folder (Get-Location).Path))
             }
@@ -2443,12 +2461,25 @@ function Invoke-RoutedEnd {
     $forceHost = if ($Parameters.VM -or $Chosen) { $targets[0] } else { @($all | Where-Object { $_.Where -and $_.Where.holds } | ForEach-Object { $_.Host })[0] }
     $out = @()
     $code = 0
-    foreach ($h in $targets) {
+    # The PC holding the task's VM goes first, since that's where the rule may refuse (another
+    # session still using it). If it refuses, the task isn't ending, so no other PC deletes its
+    # checkpoints either: they may be that session's saved state.
+    $holderHost = @($all | Where-Object { $_.Where -and $_.Where.holds } | ForEach-Object { $_.Host })[0]
+    $first = if ($forceHost) { $forceHost } else { $holderHost }
+    $ordered = @(@($targets | Where-Object { $_ -eq $first }) + @($targets | Where-Object { $_ -ne $first }))
+    foreach ($h in $ordered) {
         $q = @{} + $Parameters
         if ($h -ne $forceHost) { $q.Remove('Force'); $q.Remove('VM') }
         $r = Invoke-VmTestAt -HostName $h -Command 'end' -Parameters $q
         $out += @(Add-HostLabel -HostName $h -Lines $r.Output)
-        if ($r.ExitCode -ne 0) { $code = $r.ExitCode }
+        if ($r.ExitCode -ne 0) {
+            $code = $r.ExitCode
+            if ($h -eq $first) {
+                $rest = @($ordered | Where-Object { $_ -ne $h })
+                if ($rest) { $out += "So nothing was done on $(($rest | ForEach-Object { Format-HostLabel $_ }) -join ' or '): this task's checkpoints there are kept." }
+                break
+            }
+        }
     }
     if ($Parameters.Force -and -not $forceHost) {
         $out += "-Force wasn't used: this task holds no VM, so it didn't say which PC's VM to reset. Name it with -HostName (and -VM)."
@@ -2493,7 +2524,9 @@ function Get-VmTestCheckpointList {
             }
         }
     }
-    [pscustomobject]@{ computer = $env:COMPUTERNAME; freeBytes = [int64](Get-VmDiskFreeBytes); items = @($items) }
+    # Every checkpoint a task here holds a VM for, so cleanup on another PC keeps that task's older
+    # checkpoints too.
+    [pscustomobject]@{ computer = $env:COMPUTERNAME; freeBytes = [int64](Get-VmDiskFreeBytes); items = @($items); heldCheckpoints = @($heldCheckpoints) }
 }
 
 function Get-VmDiskFreeBytes {
@@ -2662,13 +2695,27 @@ function Invoke-VmTestCleanup {
     $root = Get-ReposRoot
     $cache = @{}
     $out = @()
+    # Every PC's list first: a task holding a VM on one PC keeps its older checkpoints on the
+    # others too. A PC that can't be listed may be where some task is working, so then nothing is
+    # deleted anywhere.
+    $lists = [ordered]@{}
+    $failed = @{}
     foreach ($h in $Hosts) {
-        $label = Format-HostLabel $h
         $r = Invoke-VmTestAt -HostName $h -Command 'cleanup' -Parameters @{ Json = $true }
         $json = @($r.Output | Where-Object { "$_".TrimStart().StartsWith('{') })[-1]
         $list = $null
         if ($r.ExitCode -eq 0 -and $json) { try { $list = $json | ConvertFrom-Json } catch { } }
-        if (-not $list) { $out += "On ${label}: couldn't list its checkpoints. $(@($r.Output) -join ' ')"; continue }
+        if ($list) { $lists[$h] = $list } else { $failed[$h] = @($r.Output) -join ' ' }
+    }
+    $heldAnywhere = @($lists.Values | ForEach-Object { @($_.heldCheckpoints) + @($_.items | Where-Object { $_.held } | ForEach-Object { $_.checkpoint }) } | Where-Object { $_ })
+    if ($Apply -and $failed.Count) {
+        $out += "Nothing will be deleted: $(($failed.Keys | ForEach-Object { Format-HostLabel $_ }) -join ' and ') couldn't be asked which tasks hold a VM there. Run it again when every PC can be reached."
+        $Apply = $false
+    }
+    foreach ($h in $Hosts) {
+        $label = Format-HostLabel $h
+        if ($failed.ContainsKey($h)) { $out += "On ${label}: couldn't list its checkpoints. $($failed[$h])"; continue }
+        $list = $lists[$h]
         $count = @($list.items).Count
         $free = if ([int64]$list.freeBytes -ge 0) { "$(Format-GB $list.freeBytes) free where the VMs' disks are" } else { "free space unknown" }
         $out += "On ${label}: $count task checkpoint$(if ($count -ne 1) { 's' }); $free."
@@ -2676,7 +2723,7 @@ function Invoke-VmTestCleanup {
         foreach ($i in @($list.items)) {
             $v = Get-CheckpointVerdict -Item $i -ReposRoot $root -Cache $cache -NoFetch:$NoFetch
             $who = if ($v.Branch) { Format-Task ([pscustomobject]@{ repo = $v.Repo; branch = $v.Branch; task = $v.Task }) } elseif ($v.Repo) { $v.Repo } else { 'unknown' }
-            if ($i.held) { $out += "  Keep '$($i.checkpoint)' on '$($i.vm)' ($who): its task holds a VM now."; continue }
+            if ($i.held -or $heldAnywhere -contains $i.checkpoint) { $out += "  Keep '$($i.checkpoint)' on '$($i.vm)' ($who): its task holds a VM now."; continue }
             if (-not $v.Finished) { $out += "  Keep '$($i.checkpoint)' on '$($i.vm)' ($who): $($v.Why)."; continue }
             $out += "  $(if ($Apply) { 'Delete' } else { 'Would delete' }) '$($i.checkpoint)' on '$($i.vm)' ($who): $($v.Why)."
             # When it was saved goes along: one saved again since this decision isn't deleted.

@@ -12,7 +12,8 @@ the same -Task on every command of that job.
 
   prepare [-Force] [-VM name]      one time: automatic sign-in, agent, Clean checkpoint. Works on
                                    the VM this task holds, or -VM (a pool VM); -Force replaces Clean
-                                   and needs one of those, never defaulting to the first VM
+                                   and needs one of those (with several PCs, -VM goes with -HostName),
+                                   never defaulting to the first VM
   prepare -Pool [-Force]           make the pool's other VMs from the first VM's Clean
   status                           each VM on every PC vmtest uses: its state, who has it, checkpoints
   where                            which PC and VM this task holds, and where its checkpoints are

@@ -138,7 +138,8 @@ and branch, for jobs that run side by side: each named task holds its own VM. Se
   VM holds (`begin -Force` taking a held VM, `end`, `prepare`, `prepare -Pool` remaking a copy)
   follows one rule:
   1. A free VM: yes.
-  2. The VM this task holds, from this session (or from your own terminal): yes.
+  2. The VM this task holds, from this session, from your own terminal, or under a lock that
+     doesn't say which session took it (an older vmtest's): yes.
   3. A VM whose holding session is open, or may be (one on another PC that can't be checked, or a
      lock that doesn't say who): never, with `-Force` or without. That includes the same session's
      other named tasks: a session's subagents each do their own work.

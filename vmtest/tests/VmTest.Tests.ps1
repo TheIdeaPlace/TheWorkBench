@@ -491,6 +491,17 @@ Describe "the one rule for destroying a VM's state" {
                 if (-not $forced.Allowed) { $forced.Why | Should Match 'even with -Force' }
             }
         }
+        It 'tells a session its own sibling job holds the VM, and never tells the user''s terminal that' {
+            Set-Holder '2' $b
+            Use-Session 2
+            $global:PesterRule = @{ VM = $vmName; Task = $a }
+            (InModuleScope VmTest { Get-DestroyVerdict -VMName $global:PesterRule.VM -Task $global:PesterRule.Task -Force }).Why | Should Match 'this same Claude session, for another of its jobs'
+            Set-Holder '1' $b
+            Use-Session $null
+            $why = (InModuleScope VmTest { Get-DestroyVerdict -VMName $global:PesterRule.VM -Task $global:PesterRule.Task -Force }).Why
+            $why | Should Match 'another Claude session that is still open \(session session-1'
+            $why | Should Not Match 'same Claude session'
+        }
     } finally {
         Use-Session $null
         Clear-VmTestLock -VMName $vmName
@@ -1014,6 +1025,12 @@ Describe 'the pool' {
             InModuleScope VmTest { $script:CurrentVM } | Should Be $first
             (Get-VmTestLock -VMName $first).PSObject.Properties['task'] | Should BeNullOrEmpty
         }
+        It "lets a session's own unnamed task begin while its subagents hold VMs for named jobs" {
+            Use-TwoVMs; Reset-Locks
+            Set-HeldBy 2 $second (Resolve-NamedTask 'Mine' 'x' 'nvda') 5
+            Use-Session 2
+            Invoke-VmTestBegin -Repo 'Other' -Branch 'work' | Should Match "'$first' is ready for Other / work"
+        }
         It 'still keeps another session off a named task it holds' {
             Use-TwoVMs; Reset-Locks
             $named = Resolve-NamedTask 'Mine' 'x' 'jaws'
@@ -1214,7 +1231,7 @@ Describe 'cleanup' {
         # A stand-in gh, first on PATH: prints FAKE_GH_OUT's file, or exits with FAKE_GH_EXIT.
         $bin = Join-Path $TestDrive 'fake-gh'
         New-Item -ItemType Directory $bin -Force | Out-Null
-        Set-Content (Join-Path $bin 'gh.cmd') "@echo off`r`nif not `"%FAKE_GH_EXIT%`"==`"0`" exit /b %FAKE_GH_EXIT%`r`ntype `"%FAKE_GH_OUT%`"`r`n" -Encoding ASCII
+        Set-Content (Join-Path $bin 'gh.cmd') "@echo off`r`necho %*> `"%FAKE_GH_OUT%.args`"`r`nif not `"%FAKE_GH_EXIT%`"==`"0`" exit /b %FAKE_GH_EXIT%`r`ntype `"%FAKE_GH_OUT%`"`r`n" -Encoding ASCII
         $out = Join-Path $TestDrive 'gh-out.json'
         $pathBefore = $env:PATH
         $env:PATH = "$bin;$env:PATH"
@@ -1246,6 +1263,10 @@ Describe 'cleanup' {
                 $r.None | Should Be $false
                 $r.Items.Count | Should Be 1
                 $r.Items[0].number | Should Be 2
+                # What it asked: that branch's pull requests, with the field that says whose branch.
+                $asked = Get-Content "$out.args" -Raw
+                $asked | Should Match 'pr list --head merged --state all'
+                $asked | Should Match 'isCrossRepository'
             }
             It 'an empty list is an answer' {
                 $env:FAKE_GH_EXIT = '0'
@@ -1381,6 +1402,37 @@ Describe 'cleanup' {
                 (FakeVM $first).Checkpoints -join '|' | Should Be "Clean|$($open.Checkpoint)"
             } finally { Remove-Item Env:\VMTEST_REPOS }
         }
+        # Two PCs, faked: here has the finished task's old checkpoint; HOSTB is where it holds a VM.
+        $global:CleanupDone = $done
+        function Use-TwoPCs([switch]$HostBDown) {
+            $global:CleanupHostBDown = [bool]$HostBDown
+            $global:CleanupCalls = New-Object System.Collections.Generic.List[string]
+            Mock -ModuleName VmTest Get-CheckpointVerdict { [pscustomobject]@{ Finished = $true; Why = 'merged'; Repo = 'Proj'; Branch = 'merged'; Task = '' } }
+            Mock -ModuleName VmTest Invoke-VmTestAt {
+                $global:CleanupCalls.Add("$HostName $(($Parameters.Keys | Sort-Object) -join ',')")
+                if ($HostName -eq 'HOSTB') {
+                    if ($global:CleanupHostBDown) { return [pscustomobject]@{ Output = @("Couldn't reach HOSTB: it's off."); ExitCode = 1 } }
+                    $l = [pscustomobject]@{ computer = 'HOSTB'; freeBytes = 1GB; items = @(); heldCheckpoints = @($global:CleanupDone.Checkpoint) }
+                } else {
+                    $l = [pscustomobject]@{ computer = 'HERE'; freeBytes = 1GB; heldCheckpoints = @()
+                        items = @([pscustomobject]@{ vm = 'V'; vmState = 'Saved'; checkpoint = $global:CleanupDone.Checkpoint; created = '2026-12-01T12:00:00.0000000Z'; repo = 'Proj'; branch = 'merged'; task = ''; held = $false; vmHeldBy = '' }) }
+                }
+                [pscustomobject]@{ Output = @($l | ConvertTo-Json -Compress -Depth 5); ExitCode = 0 }
+            }
+        }
+        It 'keeps a finished-looking checkpoint whose task holds a VM on another PC' {
+            Use-TwoPCs
+            $out = @(Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -Apply -NoFetch) -join "`n"
+            $out | Should Match 'its task holds a VM now'
+            @($global:CleanupCalls | Where-Object { $_ -like '*CleanupList*' }).Count | Should Be 0
+        }
+        It "deletes nothing anywhere when a PC can't be asked which tasks hold a VM there" {
+            Use-TwoPCs -HostBDown
+            $out = @(Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -Apply -NoFetch) -join "`n"
+            $out | Should Match "Nothing will be deleted: HOSTB couldn't be asked"
+            @($global:CleanupCalls | Where-Object { $_ -like '*CleanupList*' }).Count | Should Be 0
+        }
+        Remove-Variable -Scope Global CleanupDone, CleanupHostBDown, CleanupCalls -ErrorAction SilentlyContinue
         Remove-Variable -Scope Global FakePRs, PesterItem, PesterRoot -ErrorAction SilentlyContinue
     }
     $env:VMTEST_POOL = '1'
@@ -1447,7 +1499,21 @@ Describe 'making the pool' {
         Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -VMName $second -Force
         Mock -ModuleName VmTest Remove-VM { throw 'must not be called' }
         { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } | Should Throw 'held for Other / work'
+        $err = $null
+        try { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } catch { $err = $_ }
+        # It has no -Force to offer, so the refusal doesn't suggest one.
+        $err.Exception.Message | Should Not Match '-Force'
         Clear-VmTestLock -VMName $second
+        $env:VMTEST_POOL = '1'
+    }
+    It "never deletes a copy holding a task's saved state, even one saved after prepare -Pool first looked" {
+        $env:VMTEST_POOL = '2'
+        $t = Resolve-Task -Repo 'Other' -Branch 'work'
+        Use-FakePool @{ $env:VMTEST_VM = (New-FakeVM); $second = (New-FakeVM -Checkpoints 'Clean', $t.Checkpoint -Notes 'vmtest pool VM') }
+        Clear-VmTestLock -VMName $second
+        Mock -ModuleName VmTest Remove-VM { throw 'must not be called' }
+        { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } | Should Throw 'has saved state'
+        (FakeVM $second).Checkpoints -contains $t.Checkpoint | Should Be $true
         $env:VMTEST_POOL = '1'
     }
     It 'uses an earlier copy of the same Clean again, but never a half-made one' {
@@ -2363,7 +2429,8 @@ Describe 'several PCs (VMTEST_HOSTS)' {
             Use-World @{ local = @{ Where = (New-Where -CheckpointOn 'ClaudeTesting-2') }; HOSTB = @{ Where = (New-Where -Holds 'ClaudeTesting') } }
             $r = Invoke-Routed 'end'
             $r.ExitCode | Should Be 0
-            $r.Output -join '|' | Should Be "On this PC ($env:COMPUTERNAME): end ran on local|On HOSTB: end ran on HOSTB"
+            # The PC holding the VM goes first, so a refusal there stops the rest.
+            $r.Output -join '|' | Should Be "On HOSTB: end ran on HOSTB|On this PC ($env:COMPUTERNAME): end ran on local"
             InModuleScope VmTest { Get-PlacedHost (Resolve-Task -Repo 'Mine' -Branch 'x') } | Should BeNullOrEmpty
         }
         It 'end -Force resets a VM only on the PC holding the task, never on one with just its checkpoint' {
@@ -2437,13 +2504,25 @@ Describe 'several PCs (VMTEST_HOSTS)' {
         }
         It 'a bare prepare -Force goes to the PC where the task from this folder holds its VM' {
             Use-World @{ local = @{ Where = (New-Where -Free 1) }; HOSTB = @{ Where = (New-Where -Holds 'ClaudeTesting-3' -Free 0) } }
-            Mock -ModuleName VmTest Resolve-Task { [pscustomobject]@{ Repo = 'Mine'; Branch = 'x'; Name = ''; Checkpoint = 'task Mine x 000000'; Legacy = '' } }
+            # The tests run inside a git checkout, so the folder names a task.
             (Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both).Output | Should Be 'On HOSTB: prepare ran on HOSTB'
             Use-World @{ local = @{ Where = (New-Where -Free 1) }; HOSTB = @{ Where = (New-Where -Free 1) } }
             { Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both } | Should Throw 'holds no VM on any PC'
-            Mock -ModuleName VmTest Resolve-Task { throw 'Not in a git repository' }
-            { Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both } | Should Throw 'give -HostName and -VM'
+            # Outside any repo there's no task at all.
+            Push-Location $TestDrive
+            try { { Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both } | Should Throw 'give -HostName and -VM' }
+            finally { Pop-Location }
             @($global:AtCalls | Where-Object { $_ -like '* prepare' }).Count | Should Be 0
+        }
+        It "end asks the PC holding the task's VM first, and touches no other PC when that one refuses" {
+            Use-World @{ local = @{ Where = (New-Where -CheckpointOn 'ClaudeTesting') }; HOSTB = @{ Where = (New-Where -Holds 'ClaudeTesting-3'); Code = 1; Out = "vmtest end failed: held by another Claude session that is still open" } }
+            $r = Invoke-Routed 'end'
+            $r.ExitCode | Should Be 1
+            @($global:AtCalls | Where-Object { $_ -like '* end' }) -join '|' | Should Be 'HOSTB end'
+            ($r.Output -join ' ') | Should Match "nothing was done on this PC .*checkpoints there are kept"
+            Use-World @{ local = @{ Where = (New-Where -CheckpointOn 'ClaudeTesting') }; HOSTB = @{ Where = (New-Where -Holds 'ClaudeTesting-3') } }
+            $r = Invoke-Routed 'end'
+            @($global:AtCalls | Where-Object { $_ -like '* end' }) -join '|' | Should Be 'HOSTB end|local end'
         }
         It 'a typed delete list for cleanup never reaches any PC, and -Target is no way round it' {
             Use-World @{ local = @{ Where = (New-Where) }; HOSTB = @{ Where = (New-Where) } }
