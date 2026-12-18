@@ -80,6 +80,9 @@ Run it from the repo you're working in, so the task is named after that repo and
 powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$env:VMTEST_HOME\vmtest.ps1" <command>
 ```
 
+Every command takes `-Task <name>` too (or reads `VMTEST_TASK`). It names a task within the repo
+and branch, for jobs that run side by side: each named task holds its own VM. See "Rules worth knowing".
+
 | Command | What it does |
 |---|---|
 | `begin [-VM name] [-Wait]` | Takes a VM for this repo and branch. If this task already has one, carries on from wherever it is, even if the VM was saved or turned off in the meantime. Otherwise it takes a free VM and restores the task's checkpoint, or Clean the first time. `-Wait` keeps trying for up to `-Timeout` seconds (default 600) when every VM is busy. |
@@ -95,7 +98,8 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$env:VMTEST
 | `close [-Window w]` | Closes a window, then reports whether it really went. |
 | `shot <file.png> [-FromHost]` | Takes a picture of the VM's screen. |
 | `save` | Checkpoints this task, parks the VM and frees it for other tasks. |
-| `end [-Force -VM name]` | Use after the work is merged. Deletes the task's checkpoints from every VM, and puts the VM it holds back to Clean. With `-Force`, it resets `-VM` (or the first VM) even if another task holds it. |
+| `end [-Force -VM name]` | Use after the work is merged. Deletes the task's checkpoints from every VM, and puts the VM it holds back to Clean. `-Force -VM name` resets that VM when another task holds it, but only once that task's session has closed (see "Who may destroy a VM's state"). |
+| `cleanup [-Apply] [-NoFetch]` | Lists every task checkpoint on the pool's VMs, on every PC vmtest uses, and whether its task is finished. Finished means `gh` reports a pull request from the task's own branch (not a fork's) merged after the checkpoint was saved, none still open, and nothing on the branch since. A branch that's merely deleted or merged by git doesn't count. It asks the repos under `VMTEST_REPOS`, or beside the one it runs from, after a `git fetch --prune` (`-NoFetch` skips that). `-Apply` deletes the finished ones. See "Cleaning up checkpoints". |
 | `status` | Lists each VM, on every PC vmtest uses: its state, who has it and since when, when they last used it, and its checkpoints. |
 | `where [-Json]` | Says which PC and VM this task holds, where its saved checkpoints are, and how many VMs each PC has free. |
 | `prepare -Pool [-Force]` | Makes the pool's other VMs from the first VM's Clean. `-Force` remakes the ones made from an older Clean, except any a task is using or has saved state on. |
@@ -106,10 +110,15 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$env:VMTEST
 
 - **Test suites count.** A suite in which any test builds a GUI window (wx, WinForms, WPF, Qt...), even briefly, even if it's called a unit test, runs in the VM. Only builds and tests that never create a window stay on your PC. The skill has a recipe for running a repo's tests in the VM: install the runtime with winget, copy the repo in with `git archive`, install dependencies the way CI does, run the tests.
 - **One task per VM.** Each VM has its own lock, and a task holds at most one VM. Every command that works inside a VM uses the one its task holds.
+  - A task is a repo and branch, and a name if it's given one with `-Task` (or `VMTEST_TASK`).
+    Named tasks are for jobs that run side by side, such as one session's subagents: each has its
+    own VM and checkpoint, and is saved and ended on its own. An unnamed task's checkpoint keeps the
+    name it always had. A name is up to 30 letters, digits, `.`, `_` and `-`.
   - `begin` takes a free VM. If every VM is busy, it says who holds each one and when they last used it.
   - A task that has left its VM unused for `VMTEST_STALE_MINUTES` (two hours) is saved for it, not thrown away, and its VM goes to the waiting task. Its next `begin` carries on from that save.
   - While the Claude session holding the VM is still open, that wait is `VMTEST_OPEN_STALE_MINUTES` (eight hours) instead, since the session may just be busy with other work.
-  - `-Force` takes the longest-unused VM anyway, and anything that task hadn't saved is lost.
+  - `-Force` takes a VM another task holds only once that task's session has closed, and anything
+    it hadn't saved is lost. It never takes a VM from a session that may still be open.
   - Commands that change a VM wait for each other, so two sessions can't take the same one.
 - **One session per task.** A lock records the Claude session that took it (from `CLAUDE_PID` and
   `CLAUDE_CODE_SESSION_ID`, which Claude Code sets). A task is a repo and branch, so two sessions on
@@ -120,8 +129,25 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$env:VMTEST
     takes the VM over where it is.
   - A lock taken by an older vmtest belongs to anyone running its task, until a session's `begin` claims it.
   - Commands run outside Claude Code (you, at your own terminal) aren't kept out.
-  - A session that already holds a VM can't `begin` a second task without `-Force`: that's nearly
-    always vmtest run from the wrong folder. `save` the first task to move on to another.
+  - A session that already holds a VM can't `begin` a second unnamed task: that's nearly always
+    vmtest run from the wrong folder. `save` the first task to move on to another. A
+    named task can: that's how one session holds several VMs at once. A session's subagents share
+    its session, so each takes its VM under its own `-Task` name. Another session still can't take
+    any of them.
+- **Who may destroy a VM's state.** Every command that reverts, remakes, resets or deletes what a
+  VM holds (`begin -Force` taking a held VM, `end`, `prepare`, `prepare -Pool` remaking a copy)
+  follows one rule:
+  1. A free VM: yes.
+  2. The VM this task holds, from this session (or from your own terminal): yes.
+  3. A VM whose holding session is open, or may be (one on another PC that can't be checked, or a
+     lock that doesn't say who): never, with `-Force` or without. That includes the same session's
+     other named tasks: a session's subagents each do their own work.
+  4. This task's own VM, from a session that has closed: yes.
+  5. Another task's VM, from a session that has closed: only with `-Force`, and that task is told
+     its unsaved state was lost.
+
+  An idle VM that `begin` saves for its task before taking it loses nothing, so that's not this
+  rule; the idle limits above decide it.
 - **A VM never just vanishes.** When a task's VM went to another task, its next command says which,
   when, and whether anything was lost. When a session runs vmtest from the wrong folder (so it asks
   about the wrong task), the message names the VM and task the session does hold.
@@ -136,6 +162,13 @@ powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$env:VMTEST
   - A command line follows batch-file rules: write a literal `%` as `%%`.
   - One cmd line is limited to 8,191 characters. Use `-ScriptFile` for anything longer.
   - Anything a `run` starts may end along with it, so use `launch` for programs that should keep running.
+  - Each run writes its output to a file of its own. A program a run's script starts with
+    `Start-Process` and leaves running inherits that file's handle; with one shared output file,
+    as before, every later run failed until it stopped. Such a program now does no harm, but its
+    output goes nowhere. For a windowless helper, start it through WMI (`Invoke-CimMethod
+    Win32_Process Create` with `conhost.exe --headless ...`), which gives it no handles of the run's.
+  - A command stops anything the VM's agent is still doing, so don't send a VM a second command
+    while a long `run` is going there.
   - A `.ps1` runs with progress records turned off. Its exit code is its own `exit N`, otherwise
     that of the last program it ran, and 1 if it throws.
   - `vmtest run` itself exits with that code.
@@ -173,13 +206,94 @@ Several Claude sessions can test at once, each in its own VM. The pool is the fi
 - **Copies vmtest didn't make are left alone.** vmtest only ever deletes or remakes a VM whose notes
   say `prepare -Pool` made it.
 
+### What's in Clean
+
+The VMs' own Windows setup is up to you, but every VM should start ready for a test, with nothing
+to install first and nothing that interrupts a run. [`image/Install-PoolImage.ps1`](image/Install-PoolImage.ps1)
+makes that image, inside a VM, run elevated. It's safe to run again. It puts in:
+
+- long paths on, for deep repo folders;
+- Windows Update unable to download or restart on its own (policy and a 5-year pause; its
+  service is left alone, since Windows sets it back), and the Store's automatic app updates off: a restart mid-run lost a test pass;
+- Git for every user, with `core.longpaths`;
+- the Visual C++ runtime (x64), which wxPython, PyQt and other native packages need;
+- the WebView2 runtime (JAWS's Speech History and apps' formatted views use it) and the .NET 10
+  desktop runtime;
+- Python 3.12, 3.13 and 3.14 for every user (`-Python` changes the list), the first on PATH and
+  the rest through `py -3.x`, with the Store's `python` stand-ins removed;
+- NVDA, given its installer (`-NvdaInstaller`, checked against its pinned hash and signature),
+  installed but not started;
+- JAWS, given its installer (`-JawsInstaller`, checked against its signature), with no licence:
+  it runs 40 minutes at a time, then needs a restart. Its first-run dialogs are off for the test user;
+- notification toasts off and OneDrive not started, since both took the foreground by themselves.
+
+It writes `C:\vmtest\image.txt` in the VM, the record of what that image holds.
+
+What that costs:
+
+- **Patches arrive only when Clean is refreshed.** With Windows Update held off, a VM is as up to
+  date as its Clean. Refresh it monthly, after Patch Tuesday (see "Keeping Clean up to date"), and
+  whenever a test needs a newer Windows.
+- **Versions aren't pinned.** winget installs whatever version of Git, the runtimes and Python is
+  current that day, so two images made a month apart differ. `image.txt` records what each got.
+- **JAWS is checked by signature only.** Its installer must be signed by Freedom Scientific, but no
+  hash is pinned, so any signed JAWS installer passes. NVDA's is pinned to one hash.
+
+To give a pool VM this image (it works on one VM at a time, so a busy VM can wait):
+
+1. `vmtest begin -Repo vmtest-image -Branch refresh -Task <vm> -VM <vm>`, which starts from Clean.
+2. `push` the script and the installers, then
+   `run "powershell -NoProfile -ExecutionPolicy Bypass -File C:\vmtest\files\Install-PoolImage.ps1 -NvdaInstaller ... -JawsInstaller ..." -Elevated -Timeout 3600`.
+3. `run "shutdown /r /t 3" -Elevated`, then `begin` again (same task) once it's back, and check
+   with `run` that no screen reader started by itself.
+4. `vmtest prepare -Force -Repo vmtest-image -Branch refresh -Task <vm>` saves the result as that
+   VM's new Clean and frees it. A task's checkpoint made from the old Clean is kept, and still
+   restores to what it was.
+
+`prepare` works on the VM its task holds, on whichever PC that is: the task named with `-Repo`,
+`-Branch` and `-Task`, or the one the folder is on. With `-Force` it stops if that task holds no VM,
+and with no task at all it wants `-VM` (and `-HostName` with several PCs); it never falls back to a
+PC's first VM. `-VM` must be one of the pool's VMs. And it follows the rule in "Who may destroy a
+VM's state" like every other command.
+
+Keep an export of a finished Clean off the PC as well (`Export-VMSnapshot`), so a pool can be
+rebuilt without redoing all of this.
+
+### Cleaning up checkpoints
+
+A task that never ran `end` leaves its checkpoint behind, and each holds everything that task
+changed: tens of GB. `vmtest cleanup` lists them all, with what it would do and why, and
+`vmtest cleanup -Apply` deletes the ones whose work is finished.
+
+- **Finished** needs plain evidence: a pull request from the task's own branch (a fork's branch of
+  the same name doesn't count) merged after the
+  checkpoint was last saved (asked of `gh`, which sees squash merges too), no pull request from it
+  still open, and nothing on the branch, here or on origin, beyond what merged. A branch that's
+  merely deleted, or has no commits of its own, proves nothing: it may live on another PC, or its
+  work may not be committed yet. Without `gh`, nothing counts as finished. Anything it can't decide
+  is kept, and it says why.
+- It finds each task's repo and branch from a record every task leaves when it takes a VM, or, for
+  an unnamed task's checkpoint made before vmtest kept them, by working out which branch (here, on
+  origin, or in the repo's recent merged pull requests) makes the checkpoint's name. A named task's
+  checkpoint with no record is kept.
+- Deleting a checkpoint can't be undone. Run `cleanup` first, read its list, then `cleanup -Apply`.
+- It never deletes Clean, a checkpoint whose name vmtest didn't make, one on a VM outside the pool,
+  one whose task holds a VM, one saved again after `cleanup` looked at it, or any on a VM that is
+  running (deleting one merges its disk, which would slow a test in progress; the next cleanup gets
+  it).
+- Only `cleanup -Apply` deletes. The list it sends to the PC with the VMs is its own: vmtest refuses
+  one typed by hand, and never passes one on.
+
 ### Keeping Clean up to date
 
 Clean doesn't get Windows updates by itself. To refresh it, use a throwaway task on the first VM:
 
 1. `vmtest begin -VM ClaudeTesting -Repo vmtest -Branch refresh`, which starts from Clean.
-2. Apply updates with `vmtest run ... -Elevated` or Windows Update.
-3. `vmtest prepare -Force -Repo vmtest -Branch refresh`. This saves the result as the new Clean and frees the VM.
+2. Apply updates with `vmtest run ... -Elevated` or Windows Update. A VM made with
+   `Install-PoolImage.ps1` has Windows Update switched off: run the script with `-AllowUpdates`
+   first, which turns it back on and changes nothing else, and run it again without that afterwards,
+   which turns it off again and leaves the rest as it is.
+3. `vmtest prepare -Force -Repo vmtest -Branch refresh` (the same task). This saves the result as the new Clean and frees the VM.
 4. `vmtest prepare -Pool -Force` remakes the copies from the new Clean, so they don't drift apart.
    It skips a copy a task is using, and a copy holding a task's saved state, and names those tasks;
    once they `end` (or `begin` and `save` on another VM), run it again. A copy already made from the
@@ -348,6 +462,12 @@ exist. They cover:
 - checkpoint names, including their hash, and recovering from a save that was cut short;
 - `begin`'s resume-or-restore decision, for every VM state;
 - the lock, `save`, `end`, `prepare` and `run`'s argument checks;
+- the one rule for destroying a VM's state, as a table of every kind of holder (free, this task,
+  this session's sibling task, another open session, a closed one, one that can't be checked)
+  with and without `-Force`, and `begin -Force`, `end -Force`, `prepare -Force` and `prepare -Pool`
+  each held to it;
+- `cleanup`: its verdicts against a real git repo, a checkpoint saved again after the decision,
+  a fork's pull request, gh missing or failing, and a delete list typed by hand or forwarded;
 - the pool: which VM `begin` picks, saving an idle task, the memory check, `-Wait`, per-VM locks,
   the pool's size and names, and that `prepare -Pool` never touches a VM it didn't make;
 - Claude sessions: which session holds a lock, longer idle time for open sessions, keeping a second

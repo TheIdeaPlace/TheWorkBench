@@ -10,6 +10,14 @@ Remove-Item Env:\CLAUDE_PID, Env:\CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyCo
 # And as if on this PC, even where VMTEST_HOST is set. 'another PC' sets these itself.
 Remove-Item Env:\VMTEST_HOST, Env:\VMTEST_ON_HOST, Env:\VMTEST_REMOTE_HOLDER, Env:\VMTEST_REMOTE_LIVE, Env:\VMTEST_REMOTE_FOLDER,
     Env:\VMTEST_HOST_PATH -ErrorAction SilentlyContinue
+# And with vmtest's defaults, whatever the PC running the tests has set.
+Remove-Item Env:\VMTEST_STALE_MINUTES, Env:\VMTEST_OPEN_STALE_MINUTES, Env:\VMTEST_RESERVE_GB, Env:\VMTEST_TASK, Env:\VMTEST_HOSTS,
+    Env:\VMTEST_REPOS -ErrorAction SilentlyContinue
+# A task with a name (-Task), as vmtest.ps1 makes one.
+function Resolve-NamedTask([string]$Repo, [string]$Branch, [string]$Name) {
+    $env:VMTEST_TASK = $Name
+    try { Resolve-Task -Repo $Repo -Branch $Branch } finally { Remove-Item Env:\VMTEST_TASK -ErrorAction SilentlyContinue }
+}
 $second = "$env:VMTEST_VM-2"
 Import-Module (Join-Path $root 'VmTest.psm1') -Force
 
@@ -36,7 +44,7 @@ function Use-FakePool {
     }
     Mock -ModuleName VmTest Get-VMSnapshot {
         $v = $global:Fake.VMs["$VMName"]
-        if ($v) { $v.Checkpoints | Where-Object { -not $Name -or $Name -contains $_ } | ForEach-Object { [pscustomobject]@{ Name = $_; Id = "id-$_" } } }
+        if ($v) { $v.Checkpoints | Where-Object { -not $Name -or $Name -contains $_ } | ForEach-Object { [pscustomobject]@{ Name = $_; Id = "id-$_"; CreationTime = [datetime]'2026-12-01T12:00:00' } } }
     }
     Mock -ModuleName VmTest Checkpoint-VM { $v = $global:Fake.VMs["$Name"]; $v.Calls.Add("checkpoint $SnapshotName"); $v.Checkpoints.Add($SnapshotName) }
     Mock -ModuleName VmTest Rename-VMSnapshot {
@@ -126,6 +134,19 @@ Describe 'checkpoint names' {
     It 'refuse names with nothing usable in them' {
         { ConvertTo-TaskCheckpointName 'r' '///' } | Should Throw
     }
+    It "give a named task its own name, and leave an unnamed task's as it was" {
+        $plain = ConvertTo-TaskCheckpointName 'r' 'b'
+        $named = ConvertTo-TaskCheckpointName 'r' 'b' 'jaws'
+        $named | Should Match '^task r b jaws [0-9a-f]{6}$'
+        $named | Should Not Be $plain
+        (ConvertTo-TaskCheckpointName 'r' 'b' 'nvda') | Should Not Be $named
+        ConvertTo-TaskCheckpointName 'r' 'b' '' | Should Be $plain
+    }
+    It 'keep the name of a named task on a long branch short enough, and the name in it' {
+        $n = ConvertTo-TaskCheckpointName 'r' ('x' * 300) 'jaws'
+        ("$n (new)").Length -le 100 | Should Be $true
+        $n | Should Match ' jaws [0-9a-f]{6}$'
+    }
 }
 
 Describe 'Resolve-Task' {
@@ -145,6 +166,18 @@ Describe 'Resolve-Task' {
     }
     It 'says what to do outside a git folder' {
         { Resolve-Task -Path $env:SystemRoot } | Should Throw 'give -Repo and -Branch'
+    }
+    It 'takes the task name from VMTEST_TASK, with no first-version name to find' {
+        $t = Resolve-NamedTask 'QuickMail' 'fix/x' 'jaws-pass'
+        $t.Name | Should Be 'jaws-pass'
+        $t.Checkpoint | Should Be (ConvertTo-TaskCheckpointName 'QuickMail' 'fix/x' 'jaws-pass')
+        $t.Legacy | Should Be ''
+        (Resolve-Task -Repo 'QuickMail' -Branch 'fix/x').Name | Should Be ''
+    }
+    It 'refuses a task name that would make a bad checkpoint name' {
+        $env:VMTEST_TASK = 'two words'
+        try { { Resolve-Task -Repo 'r' -Branch 'b' } | Should Throw "The task name 'two words' won't do" }
+        finally { Remove-Item Env:\VMTEST_TASK }
     }
 }
 
@@ -394,13 +427,158 @@ Describe 'commands inside the VM' {
     Remove-Item Env:\VMTEST_STATE
 }
 
+Describe "the one rule for destroying a VM's state" {
+    # Every command that reverts, remakes, resets or deletes a VM's state asks Get-DestroyVerdict.
+    # Each row: who holds the VM, which task and session ask, and the answer without and with -Force.
+    $env:VMTEST_STATE = Join-Path $TestDrive 'rule'
+    $vmName = $env:VMTEST_VM
+    $global:FakeProcs = @{ '1' = '2026-10-22T09:00:00'; '2' = '2026-10-22T10:00:00' }
+    Mock -ModuleName VmTest Get-ProcessStartTime { $global:FakeProcs["$Id"] }
+    $a = Resolve-NamedTask 'Mine' 'x' 'nvda'
+    $b = Resolve-NamedTask 'Mine' 'x' 'jaws'
+    function Use-Session($Id) {
+        if ($Id) { $env:CLAUDE_PID = "$Id"; $env:CLAUDE_CODE_SESSION_ID = "session-$Id" }
+        else { Remove-Item Env:\CLAUDE_PID, Env:\CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyContinue }
+    }
+    # Holder: 'none' (free), a session id (1 and 2 open, 3 closed), 'terminal' (a lock that doesn't
+    # say who), or 'remote' (a session on another PC this one can't check).
+    function Set-Holder([string]$Holder, $Task) {
+        Clear-VmTestLock -VMName $vmName
+        if ($Holder -eq 'none') { return }
+        if ($Holder -eq 'remote') {
+            New-Item -ItemType Directory $env:VMTEST_STATE -Force | Out-Null
+            @{ repo = $Task.Repo; branch = $Task.Branch; task = $Task.Name; checkpoint = $Task.Checkpoint; since = (Get-Date).ToString('s'); v = 3
+                pid = 7; started = '2026-10-22T07:00:00'; session = 'session-7'; computer = 'OTHERPC' } | ConvertTo-Json | Set-Content (Join-Path $env:VMTEST_STATE 'lock.json')
+            return
+        }
+        $global:FakeProcs['3'] = '2026-10-22T08:00:00'
+        Use-Session $(if ($Holder -eq 'terminal') { $null } else { $Holder })
+        Set-VmTestLock -Task $Task -VMName $vmName -Force
+        $global:FakeProcs.Remove('3')
+    }
+    $cases = @(
+        # holder, held for, asking session, asking task, allowed without -Force, with -Force, state lost
+        @('none', $null, 2, 'a', $true, $true, $false),
+        @('2', 'a', 2, 'a', $true, $true, $false),          # its own VM, this session
+        @('terminal', 'a', 2, 'a', $true, $true, $false),   # its own VM, a lock that doesn't say who
+        @('1', 'a', 2, 'a', $false, $false, $false),        # its own task, another open session
+        @('3', 'a', 2, 'a', $true, $true, $true),           # its own task, a session that has closed
+        @('2', 'b', 2, 'a', $false, $false, $false),        # this session's sibling job: never
+        @('1', 'b', 2, 'a', $false, $false, $false),        # another task, an open session: never
+        @('3', 'b', 2, 'a', $false, $true, $true),          # another task, closed: only with -Force
+        @('terminal', 'b', 2, 'a', $false, $false, $false), # another task, can't tell: never
+        @('remote', 'b', 2, 'a', $false, $false, $false),   # another PC's session it can't check: never
+        @('remote', 'a', 2, 'a', $false, $false, $false),   # its own task, from another PC's open session
+        @('3', 'b', 2, $null, $false, $true, $true),        # no task asking ('prepare -VM'), closed holder
+        @('1', 'b', 2, $null, $false, $false, $false),      # no task asking, open holder
+        @('1', 'b', 'terminal', 'a', $false, $false, $false), # the user's terminal, another task's open session
+        @('1', 'a', 'terminal', 'a', $true, $true, $false)  # the user's terminal on its own task: as before
+    )
+    try {
+        foreach ($c in $cases) {
+            $heldFor = if ($c[1] -eq 'a') { $a } elseif ($c[1] -eq 'b') { $b }
+            $asking = if ($c[3] -eq 'a') { $a }
+            It ("held by '$($c[0])' for $(if ($c[1]) { $c[1] } else { 'nothing' }), asked by session '$($c[2])' for $(if ($c[3]) { $c[3] } else { 'no task' }): " +
+                "$(if ($c[4]) { 'yes' } else { 'no' }) without -Force, $(if ($c[5]) { 'yes' } else { 'no' }) with it") {
+                Set-Holder $c[0] $heldFor
+                Use-Session $(if ($c[2] -eq 'terminal') { $null } else { $c[2] })
+                $global:PesterRule = @{ VM = $vmName; Task = $asking }
+                $plain = InModuleScope VmTest { Get-DestroyVerdict -VMName $global:PesterRule.VM -Task $global:PesterRule.Task }
+                $forced = InModuleScope VmTest { Get-DestroyVerdict -VMName $global:PesterRule.VM -Task $global:PesterRule.Task -Force }
+                $plain.Allowed | Should Be $c[4]
+                $forced.Allowed | Should Be $c[5]
+                if ($forced.Allowed) { $forced.Lost | Should Be $c[6] }
+                if (-not $forced.Allowed) { $forced.Why | Should Match 'even with -Force' }
+            }
+        }
+    } finally {
+        Use-Session $null
+        Clear-VmTestLock -VMName $vmName
+        Remove-Variable -Scope Global FakeProcs, PesterRule -ErrorAction SilentlyContinue
+        Remove-Item Env:\VMTEST_STATE
+    }
+}
+
 Describe 'prepare' {
     $env:VMTEST_STATE = Join-Path $TestDrive 'prepare'
-    It 'refuses while another task has the VM, because it reboots it' {
+    $poolBefore = $env:VMTEST_POOL
+    $env:VMTEST_POOL = '1'
+    $global:FakeProcs = @{ '1' = '2026-10-22T09:00:00'; '2' = '2026-10-22T10:00:00' }
+    Mock -ModuleName VmTest Get-ProcessStartTime { $global:FakeProcs["$Id"] }
+    function Use-Session([int]$Id) { $env:CLAUDE_PID = "$Id"; $env:CLAUDE_CODE_SESSION_ID = "session-$Id" }
+    try {
+    It "refuses while another task holds the VM, with -Force or without, and touches nothing" {
         Use-FakeHyperV
         Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -Force
-        { Invoke-VmTestPrepare -Repo 'r' -Branch 'b' } | Should Throw 'Prepare reboots it'
+        { Invoke-VmTestPrepare -VM $env:VMTEST_VM -Repo 'r' -Branch 'b' } | Should Throw 'already has a Clean'
+        { Invoke-VmTestPrepare -VM $env:VMTEST_VM -Repo 'r' -Branch 'b' -Force } | Should Throw "so it won't: '$env:VMTEST_VM' is held for Other / work"
         $global:Fake.Calls.Count | Should Be 0
+        Clear-VmTestLock
+    }
+    It "for a named task that holds no VM here, stops instead of remaking the first VM" {
+        Use-FakeHyperV
+        Clear-VmTestLock
+        { Invoke-VmTestPrepare -Repo 'r' -Branch 'b' -Force } | Should Throw 'holds no VM on this PC'
+        $global:Fake.Calls.Count | Should Be 0
+    }
+    It "for the task worked out from the folder, stops too when that task holds no VM" {
+        Use-FakeHyperV
+        Clear-VmTestLock
+        # The test runs inside a git checkout, so the folder names a task.
+        { Invoke-VmTestPrepare -Force } | Should Throw 'holds no VM on this PC'
+        $global:Fake.Calls.Count | Should Be 0
+    }
+    It "with -Force and no task at all, wants -VM rather than taking the first VM" {
+        Use-FakeHyperV
+        Clear-VmTestLock
+        Push-Location $TestDrive
+        try { { Invoke-VmTestPrepare -Force } | Should Throw 'give -VM' } finally { Pop-Location }
+        $global:Fake.Calls.Count | Should Be 0
+    }
+    It "won't touch a VM outside the pool, whatever -VM says" {
+        Use-FakeHyperV
+        Clear-VmTestLock
+        { Invoke-VmTestPrepare -VM 'SomeOtherVM' -Force } | Should Throw "'SomeOtherVM' isn't one of the pool's test VMs"
+        { Invoke-VmTestPrepare -VM 'SomeOtherVM' } | Should Throw "isn't one of the pool's test VMs"
+        $global:Fake.Calls.Count | Should Be 0
+    }
+    It "won't take a VM from another session that is still open, even with -Force" {
+        Use-FakeHyperV
+        try {
+            Use-Session 1
+            Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -Force
+            Use-Session 2
+            { Invoke-VmTestPrepare -VM $env:VMTEST_VM -Force } | Should Throw 'another Claude session that is still open'
+            $global:Fake.Calls.Count | Should Be 0
+            (Get-VmTestLock).repo | Should Be 'Other'
+        } finally { Remove-Item Env:\CLAUDE_PID, Env:\CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyContinue; Clear-VmTestLock }
+    }
+    It "won't remake a VM this same session holds for a sibling named task, even with -Force" {
+        Use-FakeHyperV
+        try {
+            Use-Session 1
+            Set-VmTestLock -Task (Resolve-NamedTask 'Mine' 'x' 'jaws') -Force
+            $env:VMTEST_TASK = 'nvda'
+            try {
+                { Invoke-VmTestPrepare -VM $env:VMTEST_VM -Repo 'Mine' -Branch 'x' -Force } | Should Throw 'this same Claude session, for another of its jobs'
+            } finally { Remove-Item Env:\VMTEST_TASK }
+            { Invoke-VmTestPrepare -VM $env:VMTEST_VM -Repo 'Mine' -Branch 'x' -Force } | Should Throw 'this same Claude session, for another of its jobs'
+            $global:Fake.Calls.Count | Should Be 0
+            (Get-VmTestLock).task | Should Be 'jaws'
+        } finally { Remove-Item Env:\CLAUDE_PID, Env:\CLAUDE_CODE_SESSION_ID -ErrorAction SilentlyContinue; Clear-VmTestLock }
+    }
+    It "with -VM, refuses a VM other than the one the task holds" {
+        Use-FakeHyperV
+        $env:VMTEST_POOL = '2'
+        try {
+            Set-VmTestLock -Task (Resolve-Task -Repo 'Mine' -Branch 'x') -VMName "$env:VMTEST_VM-2" -Force
+            { Invoke-VmTestPrepare -VM $env:VMTEST_VM -Repo 'Mine' -Branch 'x' -Force } | Should Throw "holds '$env:VMTEST_VM-2', not '$env:VMTEST_VM'"
+            $global:Fake.Calls.Count | Should Be 0
+        } finally { Clear-VmTestLock -VMName "$env:VMTEST_VM-2"; $env:VMTEST_POOL = '1' }
+    }
+    } finally {
+        if ($null -eq $poolBefore) { Remove-Item Env:\VMTEST_POOL -ErrorAction SilentlyContinue } else { $env:VMTEST_POOL = $poolBefore }
+        Remove-Variable -Scope Global FakeProcs -ErrorAction SilentlyContinue
     }
     It 'refuses to replace Clean without -Force' {
         Use-FakeHyperV
@@ -551,12 +729,13 @@ Describe 'the pool' {
         $err.Exception.Data['vmtestBusy'] | Should Be $true
         @(Get-AllCalls).Count | Should Be 0
     }
-    It 'with -Force takes the longest-idle VM and says what was lost' {
+    It "with -Force still won't take a VM whose holder can't be shown to have closed" {
         Use-TwoVMs; Reset-Locks
         Set-HeldSince $first $other 5
         Set-HeldSince $second $third 30
-        Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' -Force | Should Match 'taken from Third / y with -Force'
-        Find-TaskVM $mine | Should Be $second
+        { Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' -Force } | Should Throw '-Force only takes a VM from a session that has closed'
+        @(Get-AllCalls).Count | Should Be 0
+        (Get-VmTestLock -VMName $second).repo | Should Be 'Third'
     }
     It 'gives the VM asked for with -VM, and refuses one that is not in the pool' {
         Use-TwoVMs; Reset-Locks
@@ -623,11 +802,18 @@ Describe 'the pool' {
             Set-Content (Join-Path $env:VMTEST_STATE 'lock.json')
         InModuleScope VmTest { Test-LockStale (Get-VmTestLock $env:VMTEST_VM) } | Should Be $false
     }
-    It 'end -VM refuses a VM outside the pool, and -Force names the task that lost its state' {
+    It "end -VM refuses a VM outside the pool, and -Force won't reset a VM whose holder can't be shown to have closed" {
         Use-TwoVMs; Reset-Locks
         { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM 'SomeoneElsesVM' -Force } | Should Throw "isn't one of the pool's test VMs"
         Set-HeldSince $second $other 5
-        Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM $second -Force | Should Match 'in use by Other / work, whose unsaved state is lost'
+        { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM $second -Force } | Should Throw "can't be shown to have closed"
+        @(Get-AllCalls).Count | Should Be 0
+        (Get-VmTestLock -VMName $second).repo | Should Be 'Other'
+    }
+    It 'end -Force without -VM never resets some VM by default' {
+        Use-TwoVMs; Reset-Locks
+        { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -Force } | Should Throw 'Name the VM to reset with -VM'
+        @(Get-AllCalls).Count | Should Be 0
     }
     Context 'Claude sessions' {
         # Fake Claude processes: process id -> start time. Process 1, 2 and 4 are open; 3 has closed.
@@ -789,11 +975,17 @@ Describe 'the pool' {
             $s | Should Match "'$first': Running, in use by Other / work since .* ago, by a Claude session that is open"
             $s | Should Match "'$second': Saved, in use by Third / y since .* ago, by a Claude session that has closed"
         }
-        It 'end -Force tells the task it evicted' {
+        It "end -Force resets another task's VM only once its session has closed, and tells that task" {
             Use-TwoVMs; Reset-Locks
             Set-HeldBy 1 $second $other 5
             Use-Session 2
-            Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM $second -Force | Out-Null
+            { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM $second -Force } | Should Throw 'another Claude session that is still open'
+            @(Get-AllCalls).Count | Should Be 0
+            Set-HeldBy 3 $second $other 5
+            Use-Session 2
+            { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM $second } | Should Not Throw
+            (Get-VmTestLock -VMName $second).repo | Should Be 'Other'
+            Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -VM $second -Force | Should Match 'in use by Other / work, whose unsaved state is lost'
             Use-Session 1
             $err = $null
             try { Assert-TaskHasVM -Repo 'Other' -Branch 'work' } catch { $err = $_ }
@@ -806,6 +998,45 @@ Describe 'the pool' {
             { Invoke-VmTestBegin -Repo 'TheWorkBench' -Branch 'main' } | Should Throw "This session already holds '$first' for Mine / x, and this is TheWorkBench / main"
             @(Get-AllCalls).Count | Should Be 0
             Get-VmTestLock -VMName $second | Should BeNullOrEmpty
+        }
+        It 'gives one session a second VM for a named task, and each name finds its own VM' {
+            Use-TwoVMs; Reset-Locks
+            Use-Session 2
+            Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' | Out-Null
+            $env:VMTEST_TASK = 'nvda'
+            try {
+                Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' | Should Match "'$second' is ready for Mine / x \(task nvda\)"
+                (Get-VmTestLock -VMName $second).task | Should Be 'nvda'
+                Assert-TaskHasVM -Repo 'Mine' -Branch 'x'
+                InModuleScope VmTest { $script:CurrentVM } | Should Be $second
+            } finally { Remove-Item Env:\VMTEST_TASK }
+            Assert-TaskHasVM -Repo 'Mine' -Branch 'x'
+            InModuleScope VmTest { $script:CurrentVM } | Should Be $first
+            (Get-VmTestLock -VMName $first).PSObject.Properties['task'] | Should BeNullOrEmpty
+        }
+        It 'still keeps another session off a named task it holds' {
+            Use-TwoVMs; Reset-Locks
+            $named = Resolve-NamedTask 'Mine' 'x' 'jaws'
+            Set-HeldBy 1 $first $named 5
+            Use-Session 2
+            $env:VMTEST_TASK = 'jaws'
+            try {
+                $err = $null
+                try { Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' } catch { $err = $_ }
+                $err.Exception.Message | Should Match "held for Mine / x \(task jaws\) by another Claude session that is still open"
+                { Assert-TaskHasVM -Repo 'Mine' -Branch 'x' } | Should Throw 'another Claude session that is still open'
+            } finally { Remove-Item Env:\VMTEST_TASK }
+            Get-VmTestLock -VMName $second | Should BeNullOrEmpty
+        }
+        It "tells a job that forgot its -Task which VMs the session holds" {
+            Use-TwoVMs; Reset-Locks
+            $named = Resolve-NamedTask 'Mine' 'x' 'jaws'
+            Set-HeldBy 2 $first $named 5
+            Use-Session 2
+            $err = $null
+            try { Assert-TaskHasVM -Repo 'Mine' -Branch 'x' } catch { $err = $_ }
+            $err.Exception.Message | Should Match "This session holds '$first' for Mine / x \(task jaws\)"
+            $err.Exception.Message | Should Match 'own name with -Task'
         }
         It 'a lock from before sessions is claimed by the session that carries on with it' {
             Reset-Locks
@@ -835,25 +1066,32 @@ Describe 'the pool' {
             try { InModuleScope VmTest { Test-HolderOpen (Get-VmTestLock $env:VMTEST_VM) } | Should Be $true }
             finally { $global:FakeProcs['1'] = '2026-10-22T09:00:00' }
         }
-        It 'begin -Force takes over its own task from an open session, and says it was forced' {
+        It "begin -Force doesn't take its own task's VM from another session that is still open" {
             Reset-Locks
             Use-FakePool -FreeGB 64 @{ $first = (New-FakeVM -State 'Running'); $second = (New-FakeVM) }
             Set-HeldBy 1 $first $mine 5
             Use-Session 2
-            Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' -Force | Should Match 'took it over from an open session, with -Force'
-            @(Get-AllCalls | Where-Object { $_ -like '*restore*' }).Count | Should Be 0
+            { Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' -Force } | Should Throw 'another Claude session that is still open'
+            @(Get-AllCalls).Count | Should Be 0
+            (Get-VmTestLock -VMName $first).pid | Should Be 1
         }
-        It "end -Force resets another open session's VM on this task only with -VM, and tells that session" {
+        It "end, with -Force and -VM or without, never resets another open session's VM on this task" {
             Reset-Locks
             Use-FakePool -FreeGB 64 @{ $first = (New-FakeVM -State 'Running'); $second = (New-FakeVM) }
             Set-HeldBy 1 $first $mine 5
             Use-Session 2
             { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -Force } | Should Throw 'another Claude session that is still open'
-            Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -Force -VM $first | Should Match "Put '$first' back to 'Clean'"
-            Use-Session 1
-            $err = $null
-            try { Assert-TaskHasVM -Repo 'Mine' -Branch 'x' } catch { $err = $_ }
-            $err.Exception.Message | Should Match "another session on this task ran 'vmtest end -Force' and put '$first' back to Clean"
+            { Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' -Force -VM $first } | Should Throw 'another Claude session that is still open'
+            @(Get-AllCalls).Count | Should Be 0
+            (Get-VmTestLock -VMName $first).pid | Should Be 1
+        }
+        It "end resets its own task's VM from a session that has closed, without -Force" {
+            Reset-Locks
+            Use-FakePool -FreeGB 64 @{ $first = (New-FakeVM -State 'Running'); $second = (New-FakeVM) }
+            Set-HeldBy 3 $first $mine 5
+            Use-Session 2
+            Invoke-VmTestEnd -Repo 'Mine' -Branch 'x' | Should Match "Put '$first' back to 'Clean'"
+            Get-VmTestLock -VMName $first | Should BeNullOrEmpty
         }
         It 'save works from another session once the holder has closed' {
             Reset-Locks
@@ -882,6 +1120,269 @@ Describe 'the pool' {
         InModuleScope VmTest { Format-Since $global:PesterTime } | Should Be (Get-Date $t).ToString('h:mm tt')
     }
     Reset-Locks
+    $env:VMTEST_POOL = '1'
+    Remove-Item Env:\VMTEST_STATE
+}
+
+Describe 'cleanup' {
+    $env:VMTEST_STATE = Join-Path $TestDrive 'cleanup'
+    $env:VMTEST_POOL = '2'
+    $first = $env:VMTEST_VM
+    $done = Resolve-Task -Repo 'Proj' -Branch 'merged'
+    $open = Resolve-Task -Repo 'Proj' -Branch 'open'
+    Mock -ModuleName VmTest Get-VmDiskFreeBytes { [int64]100GB }
+
+    Context 'on the PC with the VMs' {
+        function Use-CleanupPool {
+            Use-FakePool -FreeGB 64 @{
+                $first  = (New-FakeVM -Checkpoints 'Clean', $done.Checkpoint, 'Before the screen reader update' -State 'Saved')
+                $second = (New-FakeVM -Checkpoints 'Clean', $open.Checkpoint -State 'Running')
+            }
+            foreach ($n in $first, $second) { Clear-VmTestLock -VMName $n }
+        }
+        # Deleting is only for 'cleanup' itself, which sets this on the way.
+        $env:VMTEST_ROUTED = '1'
+        try {
+        It "lists only vmtest's task checkpoints on the pool's VMs, whose they are, and when they were saved" {
+            Use-CleanupPool
+            InModuleScope VmTest { Set-TaskRecord (Resolve-Task -Repo 'Proj' -Branch 'merged') }
+            $l = Get-VmTestCheckpointList
+            @($l.items | ForEach-Object { $_.checkpoint }) -join '|' | Should Be "$($done.Checkpoint)|$($open.Checkpoint)"
+            $item = @($l.items)[0]
+            $item.repo | Should Be 'Proj'
+            $item.branch | Should Be 'merged'
+            $item.held | Should Be $false
+            $item.created | Should Be ([datetime]'2026-12-01T12:00:00').ToUniversalTime().ToString('o')
+            $l.freeBytes | Should Be 100GB
+        }
+        $savedAt = ([datetime]'2026-12-01T12:00:00').ToUniversalTime().ToString('o')
+        It 'deletes a finished task checkpoint, and nothing else' {
+            Use-CleanupPool
+            $r = Remove-VmTestCheckpoints -Json (ConvertTo-Json -Compress @([pscustomobject]@{ vm = $first; checkpoint = $done.Checkpoint; created = $savedAt }))
+            $r | Should Match '^Deleted'
+            (FakeVM $first).Checkpoints -join '|' | Should Be 'Clean|Before the screen reader update'
+            (FakeVM $second).Checkpoints -join '|' | Should Be "Clean|$($open.Checkpoint)"
+        }
+        It 'leaves a checkpoint saved again after cleanup decided, or one sent with no saved time' {
+            Use-CleanupPool
+            $later = ([datetime]'2026-12-05T12:00:00').ToUniversalTime().ToString('o')
+            $r = @(Remove-VmTestCheckpoints -Json (ConvertTo-Json -Compress @([pscustomobject]@{ vm = $first; checkpoint = $done.Checkpoint; created = $later })))
+            $r[0] | Should Match 'saved again after cleanup looked at it'
+            $r = @(Remove-VmTestCheckpoints -Json (ConvertTo-Json -Compress @([pscustomobject]@{ vm = $first; checkpoint = $done.Checkpoint })))
+            $r[0] | Should Match 'saved again after cleanup looked at it'
+            (FakeVM $first).Checkpoints.Count | Should Be 3
+        }
+        It "won't delete Clean, a checkpoint made by hand, or one on a VM outside the pool" {
+            Use-CleanupPool
+            $ask = @(
+                [pscustomobject]@{ vm = $first; checkpoint = 'Clean' },
+                [pscustomobject]@{ vm = $first; checkpoint = 'Before the screen reader update' },
+                [pscustomobject]@{ vm = 'SomeOtherVM'; checkpoint = 'task x y 123456' })
+            $r = @(Remove-VmTestCheckpoints -Json (ConvertTo-Json -Compress $ask))
+            $r[0] | Should Match "vmtest didn't make it"
+            $r[1] | Should Match "vmtest didn't make it"
+            $r[2] | Should Match "isn't one of the pool's VMs"
+            (FakeVM $first).Checkpoints.Count | Should Be 3
+        }
+        It "won't delete the checkpoint of a task that holds a VM, or one on a running VM" {
+            Use-CleanupPool
+            Set-VmTestLock -Task $done -VMName $second -Force
+            $ask = @([pscustomobject]@{ vm = $first; checkpoint = $done.Checkpoint }, [pscustomobject]@{ vm = $second; checkpoint = $open.Checkpoint })
+            $r = @(Remove-VmTestCheckpoints -Json (ConvertTo-Json -Compress $ask))
+            $r[0] | Should Match 'its task holds a VM now'
+            $r[1] | Should Match 'is running'
+            (FakeVM $first).Checkpoints.Count | Should Be 3
+            (FakeVM $second).Checkpoints.Count | Should Be 2
+            Clear-VmTestLock -VMName $second
+        }
+        } finally { Remove-Item Env:\VMTEST_ROUTED -ErrorAction SilentlyContinue }
+        It "vmtest itself refuses a typed -CleanupList before doing anything" {
+            $script = Join-Path $PSScriptRoot '..\vmtest.ps1'
+            $text = & powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script cleanup -CleanupList '[]' 2>&1 | Out-String
+            $LASTEXITCODE | Should Be 1
+            $text | Should Match "-CleanupList is for vmtest's own use"
+        }
+        It "won't delete from a hand-typed list, which skips deciding what's finished" {
+            Use-CleanupPool
+            { Remove-VmTestCheckpoints -Json (ConvertTo-Json -Compress @([pscustomobject]@{ vm = $first; checkpoint = $done.Checkpoint })) } |
+                Should Throw "is for vmtest's own use"
+            (FakeVM $first).Checkpoints.Count | Should Be 3
+        }
+    }
+
+    Context 'asking gh' {
+        # A stand-in gh, first on PATH: prints FAKE_GH_OUT's file, or exits with FAKE_GH_EXIT.
+        $bin = Join-Path $TestDrive 'fake-gh'
+        New-Item -ItemType Directory $bin -Force | Out-Null
+        Set-Content (Join-Path $bin 'gh.cmd') "@echo off`r`nif not `"%FAKE_GH_EXIT%`"==`"0`" exit /b %FAKE_GH_EXIT%`r`ntype `"%FAKE_GH_OUT%`"`r`n" -Encoding ASCII
+        $out = Join-Path $TestDrive 'gh-out.json'
+        $pathBefore = $env:PATH
+        $env:PATH = "$bin;$env:PATH"
+        $env:FAKE_GH_OUT = $out
+        # Through a global, so no pipeline unrolls an empty list into nothing on the way back.
+        function Get-PRs([string]$Branch) {
+            $global:PesterGh = @{ Path = $TestDrive; Branch = $Branch }
+            InModuleScope VmTest { $global:PesterGh.Result = Get-PullRequests -Path $global:PesterGh.Path -Branch $global:PesterGh.Branch }
+            [pscustomobject]@{ None = ($null -eq $global:PesterGh.Result); Items = @($global:PesterGh.Result) }
+        }
+        try {
+            It 'counts nothing as an answer when gh fails' {
+                $env:FAKE_GH_EXIT = '1'
+                (Get-PRs 'merged').None | Should Be $true
+            }
+            It "counts nothing as an answer when gh's output isn't the list asked for" {
+                $env:FAKE_GH_EXIT = '0'
+                Set-Content $out 'not json' -Encoding ASCII
+                (Get-PRs 'merged').None | Should Be $true
+                # Without the fork field, an answer can't say whose branch it was.
+                Set-Content $out '[{"number":1,"state":"MERGED","headRefName":"merged","headRefOid":"a","mergedAt":"2026-12-02T09:00:00Z"}]' -Encoding ASCII
+                (Get-PRs 'merged').None | Should Be $true
+            }
+            It "leaves out a fork's pull request from a branch of the same name" {
+                $env:FAKE_GH_EXIT = '0'
+                Set-Content $out ('[{"number":1,"state":"MERGED","headRefName":"merged","headRefOid":"a","mergedAt":"2026-12-02T09:00:00Z","isCrossRepository":true,"headRepositoryOwner":{"login":"someone"}},' +
+                    '{"number":2,"state":"OPEN","headRefName":"merged","headRefOid":"b","mergedAt":null,"isCrossRepository":false,"headRepositoryOwner":{"login":"owner"}}]') -Encoding ASCII
+                $r = Get-PRs 'merged'
+                $r.None | Should Be $false
+                $r.Items.Count | Should Be 1
+                $r.Items[0].number | Should Be 2
+            }
+            It 'an empty list is an answer' {
+                $env:FAKE_GH_EXIT = '0'
+                Set-Content $out '[]' -Encoding ASCII
+                $r = Get-PRs 'merged'
+                $r.None | Should Be $false
+                $r.Items.Count | Should Be 0
+            }
+        } finally {
+            $env:PATH = $pathBefore
+            Remove-Item Env:\FAKE_GH_OUT, Env:\FAKE_GH_EXIT -ErrorAction SilentlyContinue
+            Remove-Variable -Scope Global PesterGh -ErrorAction SilentlyContinue
+        }
+    }
+
+    Context 'deciding which tasks are finished' {
+        # A real repo and its origin, in the test drive: main, a branch whose pull request merged,
+        # an open one, and one with no commits of its own.
+        $repos = Join-Path $TestDrive 'repos'
+        $origin = Join-Path $TestDrive 'origin.git'
+        $proj = Join-Path $repos 'Proj'
+        $g = { param($dir) $ErrorActionPreference = 'Continue'; & git -C $dir -c user.name=t -c user.email=t@t -c init.defaultBranch=main @args 2>&1 | Out-Null }
+        New-Item -ItemType Directory $repos -Force | Out-Null
+        & $g $TestDrive init --bare -b main $origin
+        & $g $repos clone $origin Proj
+        & $g $proj checkout -b main
+        Set-Content (Join-Path $proj 'a.txt') 'a'
+        & $g $proj add a.txt; & $g $proj commit -m a; & $g $proj push -u origin main
+        & $g $proj remote set-head origin main
+        & $g $proj checkout -b merged; Set-Content (Join-Path $proj 'b.txt') 'b'; & $g $proj add b.txt; & $g $proj commit -m b; & $g $proj push -u origin merged
+        $mergedTip = (& git -C $proj rev-parse merged)
+        & $g $proj checkout main; & $g $proj merge --ff-only merged; & $g $proj push origin main
+        & $g $proj checkout -b open; Set-Content (Join-Path $proj 'c.txt') 'c'; & $g $proj add c.txt; & $g $proj commit -m c; & $g $proj push -u origin open
+        & $g $proj checkout main
+        & $g $proj branch fresh
+        $gone = Resolve-Task -Repo 'Proj' -Branch 'gone/feature'
+        $fresh = Resolve-Task -Repo 'Proj' -Branch 'fresh'
+        $saved = '2026-12-01T12:00:00.0000000Z'
+        $item = { param($cp, $repo = '', $branch = '', $created = $saved) [pscustomobject]@{ checkpoint = $cp; repo = $repo; branch = $branch; task = ''; created = $created } }
+        # Pester 3.4's InModuleScope takes no arguments, so they go through globals.
+        function Get-Verdict($i) {
+            $global:PesterItem = $i; $global:PesterRoot = $repos
+            InModuleScope VmTest { Get-CheckpointVerdict -Item $global:PesterItem -ReposRoot $global:PesterRoot -NoFetch }
+        }
+        # What gh says: pull requests by branch ('' for the recent merged list), or $null for no gh.
+        function Use-PullRequests([hashtable]$ByBranch) {
+            $global:FakePRs = $ByBranch
+            Mock -ModuleName VmTest Get-PullRequests {
+                if ($null -eq $global:FakePRs) { return $null }
+                $k = if ($Branch) { $Branch } else { '' }
+                , @($global:FakePRs[$k])
+            }
+        }
+        $pr = { param($n, $state, $branch, $oid, $mergedAt) [pscustomobject]@{ number = $n; state = $state; headRefName = $branch; headRefOid = $oid; mergedAt = $mergedAt } }
+
+        It "finds a branch finished once its pull request merged after the save, with nothing since" {
+            Use-PullRequests @{ merged = @(& $pr 7 'MERGED' 'merged' $mergedTip '2026-12-02T09:00:00Z') }
+            $v = Get-Verdict (& $item $done.Checkpoint)
+            $v.Finished | Should Be $true
+            $v.Branch | Should Be 'merged'
+            $v.Why | Should Match 'pull request #7 from merged merged after this was saved'
+        }
+        It 'keeps it when that pull request merged before the save (a reused branch, or work saved after)' {
+            Use-PullRequests @{ merged = @(& $pr 7 'MERGED' 'merged' $mergedTip '2026-11-20T09:00:00Z') }
+            (Get-Verdict (& $item $done.Checkpoint)).Finished | Should Be $false
+        }
+        It 'keeps it when the branch has commits the merged pull request did not' {
+            Use-PullRequests @{ merged = @(& $pr 7 'MERGED' 'merged' ('0' * 40) '2026-12-02T09:00:00Z') }
+            (Get-Verdict (& $item $done.Checkpoint)).Why | Should Match 'has commits since pull request #7 merged'
+        }
+        It 'keeps it while the branch has an open pull request' {
+            Use-PullRequests @{ merged = @((& $pr 7 'MERGED' 'merged' $mergedTip '2026-12-02T09:00:00Z'), (& $pr 9 'OPEN' 'merged' $mergedTip $null)) }
+            (Get-Verdict (& $item $done.Checkpoint)).Why | Should Match 'open pull request'
+        }
+        It 'keeps a branch with no commits of its own, which may hold work not yet committed' {
+            Use-PullRequests @{ fresh = @() }
+            $v = Get-Verdict (& $item $fresh.Checkpoint)
+            $v.Finished | Should Be $false
+            $v.Branch | Should Be 'fresh'
+        }
+        It 'keeps a branch that is on no PC here or origin and never merged: it may live on another PC' {
+            Use-PullRequests @{ '' = @(); 'gone/feature' = @() }
+            (Get-Verdict (& $item $gone.Checkpoint 'Proj' 'gone/feature')).Finished | Should Be $false
+            (Get-Verdict (& $item $gone.Checkpoint)).Finished | Should Be $false
+        }
+        It 'finds a deleted branch finished once its pull request merged, from its record or the merged list' {
+            $p = & $pr 12 'MERGED' 'gone/feature' ('1' * 40) '2026-12-03T09:00:00Z'
+            Use-PullRequests @{ '' = @($p); 'gone/feature' = @($p) }
+            $v = Get-Verdict (& $item $gone.Checkpoint 'Proj' 'gone/feature')
+            $v.Finished | Should Be $true
+            $v.Why | Should Match 'branch is deleted'
+            $v = Get-Verdict (& $item $gone.Checkpoint)
+            $v.Finished | Should Be $true
+            $v.Branch | Should Be 'gone/feature'
+        }
+        It "keeps everything when gh isn't there to ask" {
+            Use-PullRequests $null
+            (Get-Verdict (& $item $done.Checkpoint)).Why | Should Match "gh isn't there"
+        }
+        It 'keeps a branch whose only pull request was closed without merging' {
+            Use-PullRequests @{ merged = @(& $pr 7 'CLOSED' 'merged' $mergedTip $null) }
+            (Get-Verdict (& $item $done.Checkpoint)).Why | Should Match 'no pull request from merged has merged since this was saved'
+        }
+
+        It "keeps a named task's checkpoint that has no record, since its name can't say whose it is" {
+            Use-PullRequests @{ merged = @(& $pr 7 'MERGED' 'merged' $mergedTip '2026-12-02T09:00:00Z') }
+            $named = Resolve-NamedTask 'Proj' 'merged' 'jaws'
+            (Get-Verdict (& $item $named.Checkpoint)).Why | Should Match 'no record of whose it is'
+        }
+        It "keeps main, a repo it can't find, an unreadable name, and one with no saved time" {
+            Use-PullRequests @{ main = @(& $pr 1 'MERGED' 'main' 'x' '2026-12-02T09:00:00Z') }
+            $m = Resolve-Task -Repo 'Proj' -Branch 'main'
+            (Get-Verdict (& $item $m.Checkpoint)).Finished | Should Be $false
+            $x = Resolve-Task -Repo 'Elsewhere' -Branch 'b'
+            (Get-Verdict (& $item $x.Checkpoint)).Why | Should Match 'no Elsewhere repo'
+            (Get-Verdict (& $item 'task Proj old-style')).Finished | Should Be $false
+            (Get-Verdict (& $item $done.Checkpoint '' '' '')).Why | Should Match "can't tell when it was saved"
+        }
+        It 'says what it would delete, and deletes only with -Apply' {
+            Use-PullRequests @{ merged = @(& $pr 7 'MERGED' 'merged' $mergedTip '2026-12-02T09:00:00Z'); open = @(& $pr 8 'OPEN' 'open' 'x' $null) }
+            Use-FakePool -FreeGB 64 @{ $first = (New-FakeVM -Checkpoints 'Clean', $done.Checkpoint, $open.Checkpoint -State 'Saved') }
+            Clear-VmTestLock -VMName $first
+            $env:VMTEST_REPOS = $repos
+            try {
+                Mock -ModuleName VmTest Invoke-VmTestAt { Invoke-VmTestLocally -Command $Command -Parameters $Parameters }
+                $dry = @(Invoke-VmTestCleanup -Hosts @('local') -NoFetch) -join "`n"
+                $dry | Should Match "Would delete '$([regex]::Escape($done.Checkpoint))'"
+                $dry | Should Match "Keep '$([regex]::Escape($open.Checkpoint))'"
+                $dry | Should Match '2 task checkpoints;'
+                (FakeVM $first).Checkpoints.Count | Should Be 3
+                $wet = @(Invoke-VmTestCleanup -Hosts @('local') -NoFetch -Apply) -join "`n"
+                $wet | Should Match 'Deleted'
+                (FakeVM $first).Checkpoints -join '|' | Should Be "Clean|$($open.Checkpoint)"
+            } finally { Remove-Item Env:\VMTEST_REPOS }
+        }
+        Remove-Variable -Scope Global FakePRs, PesterItem, PesterRoot -ErrorAction SilentlyContinue
+    }
     $env:VMTEST_POOL = '1'
     Remove-Item Env:\VMTEST_STATE
 }
@@ -945,7 +1446,7 @@ Describe 'making the pool' {
         Use-FakePool @{ $env:VMTEST_VM = (New-FakeVM); $second = (New-FakeVM -Notes 'vmtest pool VM') }
         Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -VMName $second -Force
         Mock -ModuleName VmTest Remove-VM { throw 'must not be called' }
-        { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } | Should Throw 'in use by Other / work'
+        { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } | Should Throw 'held for Other / work'
         Clear-VmTestLock -VMName $second
         $env:VMTEST_POOL = '1'
     }
@@ -1154,6 +1655,15 @@ Describe 'another PC (VMTEST_HOST)' {
                 Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x' } | Out-Null
                 $global:HostRuns[0].Parameters.Repo | Should Be 'Mine'
                 $global:HostRuns[0].Parameters.Branch | Should Be 'x'
+            }
+            It "sends the task's name, from -Task or VMTEST_TASK, and none for an unnamed task" {
+                Use-FakeHost
+                $env:VMTEST_TASK = 'jaws'
+                try { Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x' } | Out-Null }
+                finally { Remove-Item Env:\VMTEST_TASK }
+                $global:HostRuns[0].Parameters.Task | Should Be 'jaws'
+                Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x'; Task = '' } | Out-Null
+                $global:HostRuns[1].Parameters.ContainsKey('Task') | Should Be $false
             }
             It "tries again to find the host when its name doesn't resolve, but not for long, and never retries a sign-in" {
                 Use-FakeHost
@@ -1710,6 +2220,14 @@ Describe 'several PCs (VMTEST_HOSTS)' {
             (Invoke-Routed 'begin').Output[0] | Should Match '^On HOSTB:'
             @($global:AtCalls | Where-Object { $_ -like '* begin*' }) -join '|' | Should Be 'HOSTB begin'
         }
+        It 'gives a named task a VM on any PC even when the session holds one for another task' {
+            Reset-Placed
+            $o = [pscustomobject]@{ vm = 'ClaudeTesting-3'; repo = 'Other'; branch = 'work'; task = '' }
+            Use-World @{ local = @{ Where = (New-Where); Begin = $global:ReadyBegin }; HOSTB = @{ Where = (New-Where -Session $o); Begin = $global:ReadyBegin } }
+            $env:VMTEST_TASK = 'nvda'
+            try { $r = Invoke-Routed 'begin' } finally { Remove-Item Env:\VMTEST_TASK }
+            $r.ExitCode | Should Be 0
+        }
         It 'refuses a second VM for this session on any PC, as on one, and starts nothing' {
             Reset-Placed
             $o = [pscustomobject]@{ vm = 'ClaudeTesting-3'; repo = 'Other'; branch = 'work' }
@@ -1905,6 +2423,36 @@ Describe 'several PCs (VMTEST_HOSTS)' {
             Use-World @{ local = @{ Where = (New-Where) }; HOSTB = @{ Where = (New-Where) } }
             (Invoke-VmTestRouted -Command 'prepare' -Parameters @{} -Hosts $both).Here | Should Be $true
             (Invoke-VmTestRouted -Command 'prepare' -Parameters @{ HostName = 'HOSTB'; Pool = $true } -Hosts $both).Output | Should Be 'On HOSTB: prepare ran on HOSTB'
+        }
+        It "prepare for a task goes to the PC where that task holds its VM, not this PC's first VM" {
+            Use-World @{ local = @{ Where = (New-Where -Free 1) }; HOSTB = @{ Where = (New-Where -Holds 'ClaudeTesting-3' -Free 0) } }
+            (Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Repo = 'Mine'; Branch = 'x'; Force = $true } -Hosts $both).Output | Should Be 'On HOSTB: prepare ran on HOSTB'
+            Use-World @{ local = @{ Where = (New-Where -Holds 'ClaudeTesting') }; HOSTB = @{ Where = (New-Where) } }
+            (Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Repo = 'Mine'; Branch = 'x'; Force = $true } -Hosts $both).Here | Should Be $true
+        }
+        It 'prepare for a task that holds no VM anywhere stops, rather than remaking some other VM' {
+            Use-World @{ local = @{ Where = (New-Where -Free 1) }; HOSTB = @{ Where = (New-Where -Free 1) } }
+            { Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Repo = 'Mine'; Branch = 'x'; Force = $true } -Hosts $both } | Should Throw 'holds no VM on any PC'
+            @($global:AtCalls | Where-Object { $_ -like '* prepare' }).Count | Should Be 0
+        }
+        It 'a bare prepare -Force goes to the PC where the task from this folder holds its VM' {
+            Use-World @{ local = @{ Where = (New-Where -Free 1) }; HOSTB = @{ Where = (New-Where -Holds 'ClaudeTesting-3' -Free 0) } }
+            Mock -ModuleName VmTest Resolve-Task { [pscustomobject]@{ Repo = 'Mine'; Branch = 'x'; Name = ''; Checkpoint = 'task Mine x 000000'; Legacy = '' } }
+            (Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both).Output | Should Be 'On HOSTB: prepare ran on HOSTB'
+            Use-World @{ local = @{ Where = (New-Where -Free 1) }; HOSTB = @{ Where = (New-Where -Free 1) } }
+            { Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both } | Should Throw 'holds no VM on any PC'
+            Mock -ModuleName VmTest Resolve-Task { throw 'Not in a git repository' }
+            { Invoke-VmTestRouted -Command 'prepare' -Parameters @{ Force = $true } -Hosts $both } | Should Throw 'give -HostName and -VM'
+            @($global:AtCalls | Where-Object { $_ -like '* prepare' }).Count | Should Be 0
+        }
+        It 'a typed delete list for cleanup never reaches any PC, and -Target is no way round it' {
+            Use-World @{ local = @{ Where = (New-Where) }; HOSTB = @{ Where = (New-Where) } }
+            $list = '[{"vm":"ClaudeTesting","checkpoint":"task Mine x 000000","created":""}]'
+            { Invoke-VmTestRouted -Command 'cleanup' -Parameters @{ CleanupList = $list } -Hosts $both } | Should Throw "is for vmtest's own use"
+            { Invoke-VmTestRouted -Command 'cleanup' -Parameters @{ CleanupList = $list; HostName = 'HOSTB' } -Hosts $both } | Should Throw "is for vmtest's own use"
+            # The old way in: -Target with -Apply is now just a cleanup, which decides for itself.
+            Invoke-VmTestRouted -Command 'cleanup' -Parameters @{ Apply = $true; Target = $list; HostName = 'HOSTB' } -Hosts $both | Out-Null
+            Assert-MockCalled -ModuleName VmTest Invoke-VmTestAt -ParameterFilter { $Parameters.ContainsKey('CleanupList') -or $Parameters.ContainsKey('Target') } -Times 0 -Exactly -Scope It
         }
     }
 

@@ -1,7 +1,7 @@
 # Record one demo clip in the test VM and bring it back.
 #
 #   powershell -File clip.ps1 -Project <folder> -Name d01-orient [-App QuickMail]
-#               [-Launch 'C:\vmtest\apps\QuickMail\QuickMail.exe'] [-LaunchArgs '--profileDir C:\vmtest\demo-profile']
+#               [-Task name] [-Launch 'C:\vmtest\apps\QuickMail\QuickMail.exe'] [-LaunchArgs '--profileDir C:\vmtest\demo-profile']
 #               [-NoTranscribe] [-Whisper]
 #
 # Reads <Project>\steps\<Name>.steps, runs it in the VM with vm\demo.ps1 while recording the virtual
@@ -18,9 +18,13 @@ param(
     [string]$Launch = '',
     [string]$LaunchArgs = '',
     [switch]$NoTranscribe,
-    [switch]$Whisper
+    [switch]$Whisper,
+    # The vmtest task name (-Task) whose VM to use, for a job that runs alongside others.
+    [string]$Task
 )
 $ErrorActionPreference = 'Stop'
+# vmtest reads the task's name from VMTEST_TASK, here and in each vmtest command this starts.
+if ($Task) { $env:VMTEST_TASK = $Task }
 Import-Module (Join-Path $PSScriptRoot 'VmFiles.psm1') -Force -DisableNameChecking
 
 $Project = (Resolve-Path $Project).Path

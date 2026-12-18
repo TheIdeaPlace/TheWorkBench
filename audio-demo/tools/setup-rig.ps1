@@ -1,6 +1,6 @@
 # Turn the test VM this task holds into a recording rig for screen reader demos and tests.
 #
-#   powershell -File setup-rig.ps1 [-ScreenReader Narrator|NVDA] [-Voice '...'] [-KeepCharacterEcho]
+#   powershell -File setup-rig.ps1 [-ScreenReader Narrator|NVDA] [-Voice '...'] [-KeepCharacterEcho] [-Task name]
 #
 # Run it from the git repo whose vmtest task holds the VM ('vmtest begin' first). It:
 #   1. installs VB-Audio Virtual Cable in the VM (a Hyper-V VM has no sound device, so a screen
@@ -32,9 +32,13 @@ param(
     # NVDA 2026.2, the stable release on 2026-10-21, signed by NV Access Limited. To move to a newer
     # release, update both, from https://github.com/nvaccess/nvda/releases.
     [string]$NvdaUrl = 'https://github.com/nvaccess/nvda/releases/download/release-2026.2/nvda_2026.2.exe',
-    [string]$NvdaSha256 = 'f3f8d29974a88d687b3c4809be192219ec579c5bdabcda5aaf53635288bca824'
+    [string]$NvdaSha256 = 'f3f8d29974a88d687b3c4809be192219ec579c5bdabcda5aaf53635288bca824',
+    # The vmtest task name (-Task) whose VM to use, for a job that runs alongside others.
+    [string]$Task
 )
 $ErrorActionPreference = 'Stop'
+# vmtest reads the task's name from VMTEST_TASK, here and in each vmtest command this starts.
+if ($Task) { $env:VMTEST_TASK = $Task }
 Import-Module (Join-Path $PSScriptRoot 'VmFiles.psm1') -Force -DisableNameChecking
 $data = if ($env:AUDIODEMO_DATA) { $env:AUDIODEMO_DATA } else { Join-Path $env:LOCALAPPDATA 'audio-demo' }
 $vmDir = (Resolve-Path (Join-Path $PSScriptRoot '..\vm')).Path

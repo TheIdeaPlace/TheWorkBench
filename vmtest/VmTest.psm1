@@ -152,11 +152,38 @@ function Get-ShortHash([string]$Text) {
 
 # The checkpoint a task's VM state is kept in. The readable part loses characters Hyper-V names
 # shouldn't have, so a short hash of the exact repo and branch keeps 'feature/a' and 'feature-a' apart.
+# A named task (-Task, for jobs run side by side) adds its name to both, so each has its own
+# checkpoint and VM; an unnamed task keeps the name it always had.
 function ConvertTo-TaskCheckpointName {
-    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Branch)
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Branch, [string]$Name)
     $readable = ConvertTo-LegacyCheckpointName $Repo $Branch
+    if ($Name) {
+        if ($readable.Length -gt 80 - $Name.Length - 1) { $readable = $readable.Substring(0, 80 - $Name.Length - 1) }
+        $readable = "$readable $Name"
+    }
     if ($readable.Length -gt 80) { $readable = $readable.Substring(0, 80) }
-    "$readable $(Get-ShortHash "$Repo`n$Branch")"
+    $key = if ($Name) { "$Repo`n$Branch`n$Name" } else { "$Repo`n$Branch" }
+    "$readable $(Get-ShortHash $key)"
+}
+
+# A task's name, from -Task (vmtest.ps1 puts it in VMTEST_TASK) or VMTEST_TASK itself. Empty for
+# the usual task, which is just the repo and branch.
+function Get-TaskName {
+    $n = "$env:VMTEST_TASK".Trim()
+    if (-not $n) { return '' }
+    if ($n -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,29}$') {
+        throw "The task name '$n' won't do. Use up to 30 letters, digits, . _ and -, starting with a letter or digit."
+    }
+    $n
+}
+
+# How messages name a task, or the task a lock is for: 'repo / branch', and its name if it has one.
+function Format-Task {
+    param([Parameter(Mandatory)]$Task)
+    $p = $Task.PSObject.Properties
+    # Property names don't care about case, so a lock's 'task' and a task's 'Name' are both found.
+    $name = if ($p['Name']) { $Task.Name } elseif ($p['task']) { $Task.task } else { '' }
+    "$($Task.repo) / $($Task.branch)" + $(if ($name) { " (task $name)" } else { '' })
 }
 
 # The name the first version used, without the hash. Kept so its checkpoints are found and renamed.
@@ -201,11 +228,14 @@ function Resolve-Task {
             if (-not $Branch) { throw "Can't tell the current branch (detached HEAD?); give -Branch." }
         }
     }
+    $name = Get-TaskName
     [pscustomobject]@{
         Repo       = $Repo
         Branch     = $Branch
-        Checkpoint = ConvertTo-TaskCheckpointName $Repo $Branch
-        Legacy     = ConvertTo-LegacyCheckpointName $Repo $Branch
+        Name       = $name
+        Checkpoint = ConvertTo-TaskCheckpointName $Repo $Branch $name
+        # The first version's names never had a task name, so a named task has none to find.
+        Legacy     = if ($name) { '' } else { ConvertTo-LegacyCheckpointName $Repo $Branch }
     }
 }
 
@@ -249,10 +279,13 @@ function Set-VmTestLock {
     param([Parameter(Mandatory)]$Task, [string]$VMName = (Get-VMName), [switch]$Force)
     $held = Get-VmTestLock $VMName
     if ($held -and $held.checkpoint -ne $Task.Checkpoint -and -not $Force) {
-        throw ("'$VMName' is in use by $($held.repo) / $($held.branch) since $(Format-Since $held.since). " +
+        throw ("'$VMName' is in use by $(Format-Task $held) since $(Format-Since $held.since). " +
             "That task should run 'vmtest save' or 'vmtest end' first. Use -Force only if that task is abandoned; its unsaved VM state is lost.")
     }
     $lock = [ordered]@{ repo = $Task.Repo; branch = $Task.Branch; checkpoint = $Task.Checkpoint; since = (Get-Date).ToString('s'); v = 3 }
+    # Only a named task says so, so an unnamed task's lock looks exactly as it always has.
+    if ($Task.Name) { $lock.task = $Task.Name }
+    Set-TaskRecord $Task
     $me = Get-CurrentHolder
     if ($me) { $lock.pid = $me.pid; $lock.started = $me.started; $lock.session = $me.session }
     # Only a session on another PC (see VMTEST_HOST) is named by computer, so a lock taken here
@@ -373,12 +406,96 @@ function Assert-NotOtherSession {
     param([Parameter(Mandatory)]$Lock, [Parameter(Mandatory)]$Task)
     if ((Test-SameHolder $Lock) -or -not (Test-HolderOpen $Lock)) { return }
     $last = Format-Duration ((Get-Date) - (Get-LastActivity $Lock))
-    $e = New-BusyError ("'$($Lock.vm)' is held for $($Task.Repo) / $($Task.Branch) by another Claude session that is still open " +
-            "(session $($Lock.session)$(Get-HolderPlace $Lock), last used $last ago). Sessions on the same repo and branch are the same task, so they'd share one VM " +
+    $e = New-BusyError ("'$($Lock.vm)' is held for $(Format-Task $Task) by another Claude session that is still open " +
+            "(session $($Lock.session)$(Get-HolderPlace $Lock), last used $last ago). Sessions on the same task would share one VM " +
             "and undo each other's work. Work on another branch or worktree, wait with 'vmtest begin -Wait', or ask the user.")
     # A 'begin' across PCs must not take this task a second VM on another PC.
     $e.Data['vmtestSameTask'] = $true
     throw $e
+}
+
+# ---- who may destroy what a VM holds ------------------------------------------------------------
+#
+# The one rule for every command that reverts, remakes, resets or deletes a VM's state: 'begin
+# -Force' taking a held VM, 'end', 'prepare', and 'prepare -Pool' remaking a copy. Before it was
+# one rule, each command had its own idea of what -Force overrode, and each gap remade a VM that
+# another job was using. In order:
+#   1. No task holds the VM: yes.
+#   2. The acting task holds it, from this session (or from the user's own terminal, or a lock that
+#      doesn't say who): yes. It's this task's own work.
+#   3. The holder's session is open, or may be (it can't be checked, as for a session on another PC
+#      or a lock that doesn't say who): no, whatever the task and whatever the session, with -Force
+#      or without. That includes this session's other named tasks: a session running jobs side by
+#      side is doing several pieces of work, and the same session no longer means the same work.
+#   4. The holder's session has closed, and it's the acting task's own VM: yes. The work is this
+#      task's, and the session that had it is gone; 'begin' carries on from such a VM too.
+#   5. The holder's session has closed, and it's another task's VM: only with -Force. That task's
+#      unsaved state is lost, and it gets a note saying so.
+# How long a VM sat idle doesn't count here. 'begin' saves an idle VM's state for its task before
+# taking it, which destroys nothing; that's Test-LockStale's rule, not this one.
+function Get-DestroyVerdict {
+    param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force)
+    $lock = Get-VmTestLock $VMName
+    $answer = { param($ok, $lost, $why) [pscustomobject]@{ Allowed = [bool]$ok; Lock = $lock; Lost = [bool]$lost; Why = $why } }
+    if (-not $lock) { return & $answer $true $false '' }
+    $sameTask = [bool]($Task -and $lock.checkpoint -eq $Task.Checkpoint)
+    $sameHolder = Test-SameHolder $lock
+    if ($sameTask -and $sameHolder) { return & $answer $true $false '' }
+    $open = Test-HolderOpen $lock
+    if ($open -ne $false) {
+        $whose = if ($sameHolder -and $lock.pid) { "this same Claude session, for another of its jobs" }
+        elseif ($null -eq $open) { "a session that can't be shown to have closed" }
+        else { "another Claude session that is still open (session $($lock.session)$(Get-HolderPlace $lock))" }
+        return & $answer $false $false ("'$VMName' is held for $(Format-Task $lock) by $whose. " +
+            "Nothing takes a VM from a session that may still be using it, even with -Force. That task should run 'vmtest save' or 'vmtest end' first.")
+    }
+    if ($sameTask) { return & $answer $true $true '' }
+    if (-not $Force) {
+        return & $answer $false $false ("'$VMName' is held for $(Format-Task $lock) by a session that has closed. " +
+            "-Force takes it anyway, and that task's unsaved state on it is lost.")
+    }
+    & $answer $true $true ''
+}
+
+# The same, as a refusal: throws with the reason, else returns the verdict (its Lock and Lost say
+# whose unsaved state the caller is about to lose, for a note).
+function Assert-MayDestroy {
+    param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force, [Parameter(Mandatory)][string]$Action)
+    $v = Get-DestroyVerdict -VMName $VMName -Task $Task -Force:$Force
+    if (-not $v.Allowed) { throw "$Action, so it won't: $($v.Why)" }
+    $v
+}
+
+# ---- what each task's checkpoint is for --------------------------------------------------------
+
+# A checkpoint's name is shortened from the repo and branch, so it can't be read back into them.
+# Every task that takes a VM leaves a record saying whose its checkpoint is, so 'vmtest cleanup' can
+# ask git whether that work is finished. Kept until the checkpoint is gone.
+function Get-TaskRecordPath {
+    param([Parameter(Mandatory)][string]$Checkpoint)
+    Join-Path (Get-VmTestConfig).StateDir "task-$(Get-ShortHash $Checkpoint).json"
+}
+
+function Set-TaskRecord {
+    param([Parameter(Mandatory)]$Task)
+    try {
+        Write-StateFile (Get-TaskRecordPath $Task.Checkpoint) ([pscustomobject]@{
+                checkpoint = $Task.Checkpoint; repo = $Task.Repo; branch = $Task.Branch; task = "$($Task.Name)"; at = (Get-Date).ToString('s') })
+    } catch { }   # never fail a command over a note
+}
+
+function Get-TaskRecord {
+    param([Parameter(Mandatory)][string]$Checkpoint)
+    $p = Get-TaskRecordPath $Checkpoint
+    if (-not (Test-Path $p)) { return }
+    try { $r = Get-Content $p -Raw | ConvertFrom-Json } catch { return }
+    if ($r.checkpoint -eq $Checkpoint) { $r }
+}
+
+function Clear-TaskRecord {
+    param([Parameter(Mandatory)][string]$Checkpoint)
+    $p = Get-TaskRecordPath $Checkpoint
+    if (Test-Path $p) { Remove-Item $p -Force }
 }
 
 # ---- notes left for a task whose VM was taken --------------------------------------------------
@@ -393,7 +510,7 @@ function Set-TakenNote {
     param([Parameter(Mandatory)]$Lock, [Parameter(Mandatory)]$By, [Parameter(Mandatory)][string]$How)
     try {
         Write-StateFile (Get-TakenPath $Lock.checkpoint) ([pscustomobject]@{
-                checkpoint = $Lock.checkpoint; vm = $Lock.vm; repo = $By.Repo; branch = $By.Branch; at = (Get-Date).ToString('s'); how = $How })
+                checkpoint = $Lock.checkpoint; vm = $Lock.vm; repo = $By.Repo; branch = $By.Branch; task = "$($By.Name)"; at = (Get-Date).ToString('s'); how = $How })
     } catch { }   # never fail a command over a note
 }
 
@@ -478,27 +595,37 @@ function Assert-LockedBy {
     $name
 }
 
+# Why 'begin' won't give an unnamed task a second VM for this session. -Place names the PC of the
+# one it holds, when that's another PC.
+function Get-SecondVMMessage {
+    param([Parameter(Mandatory)]$Other, [Parameter(Mandatory)]$Task, [string]$Place, [string]$Folder = (Get-CallerFolder))
+    "This session already holds '$($Other.vm)'$Place for $(Format-Task $Other), and this is $(Format-Task $Task). " +
+        "vmtest takes the task from the folder it runs in ($Folder), so run it from that repo's folder. " +
+        "To test a second task instead, 'vmtest save' (or 'vmtest end') the first one from its folder first. " +
+        "For work meant to run alongside it, on its own VM, give each job its own name with -Task on every command, as in 'vmtest begin -Task <name>'."
+}
+
 # Why this task holds no VM, and what to do, so a session never just finds its VM gone.
 function Get-NoVMMessage {
     param([Parameter(Mandatory)]$Task)
-    $lines = @("$($Task.Repo) / $($Task.Branch) doesn't hold a test VM.")
+    $lines = @("$(Format-Task $Task) doesn't hold a test VM.")
     $taken = Get-TakenNote $Task
     if ($taken) {
         $lines += switch ($taken.how) {
-            'idle' { "'$($taken.vm)' sat unused, so at $(Format-Since $taken.at) it was saved for this task and given to $($taken.repo) / $($taken.branch). Nothing was lost." }
+            'idle' { "'$($taken.vm)' sat unused, so at $(Format-Since $taken.at) it was saved for this task and given to $(Format-Task $taken). Nothing was lost." }
             'reset' { "At $(Format-Since $taken.at), another session on this task ran 'vmtest end -Force' and put '$($taken.vm)' back to Clean, so this task's unsaved state there is lost." }
             'prepare' { "At $(Format-Since $taken.at), 'vmtest prepare -Force' remade Clean on '$($taken.vm)', so this task's unsaved state there is lost." }
-            default { "At $(Format-Since $taken.at), $($taken.repo) / $($taken.branch) took '$($taken.vm)' with -Force, so this task's unsaved state there is lost." }
+            default { "At $(Format-Since $taken.at), $(Format-Task $taken) took '$($taken.vm)' with -Force, so this task's unsaved state there is lost." }
         }
     }
     # The task comes from the folder vmtest runs in. A session whose shell went back to another
     # folder asks about the wrong task; say which VMs this session does hold.
     $elsewhere = @(Get-SessionLocks)
     foreach ($l in $elsewhere) {
-        $lines += "This session holds '$($l.vm)' for $($l.repo) / $($l.branch). vmtest takes the task from the folder it runs in ($(Get-CallerFolder)); run it from that repo's folder, or pass -Repo and -Branch."
+        $lines += "This session holds '$($l.vm)' for $(Format-Task $l). vmtest takes the task from the folder it runs in ($(Get-CallerFolder)) and -Task; run it from that repo's folder, or pass -Repo and -Branch, and the same -Task."
     }
-    $lines += if ($elsewhere) { "Don't run 'vmtest begin' here: that would take a second VM." }
-    else { "Run 'vmtest begin' first; it carries on from this task's last save, including one made for it after it sat idle." }
+    $lines += if ($elsewhere -and -not $Task.Name) { "Don't run 'vmtest begin' here: that would take a second VM. Work meant to run alongside the other gets its own name with -Task." }
+    else { "Run 'vmtest begin$(if ($Task.Name) { " -Task $($Task.Name)" })' first; it carries on from this task's last save, including one made for it after it sat idle." }
     $lines -join ' '
 }
 
@@ -856,21 +983,31 @@ function Invoke-VmTestPrepare {
     $script:CurrentVM = $null
     if ($Pool) { return Invoke-VmTestPreparePool -Force:$Force }
     Use-VmTestMutex {
+        # Which VM: -VM (one of the pool's), else the one this task holds. A task, whether named
+        # with -Repo, -Branch or -Task or worked out from the folder, never sends -Force to another
+        # VM: that fallback once remade another session's VM as Clean. Only a first-time 'prepare'
+        # (no -Force, so it stops anyway if the VM has a Clean) gets the first VM by default.
+        $named = [bool]($Repo -or $Branch -or (Get-TaskName))
         $task = $null
-        try { $task = Resolve-Task -Repo $Repo -Branch $Branch } catch {}
-        $name = if ($VM) { $VM } elseif ($task -and (Find-TaskVM $task)) { Find-TaskVM $task } else { Get-PrimaryName }
+        if ($named) { $task = Resolve-Task -Repo $Repo -Branch $Branch } else { try { $task = Resolve-Task } catch {} }
+        if ($VM -and @(Get-PoolNames) -notcontains $VM) {
+            throw "'$VM' isn't one of the pool's test VMs ($((Get-PoolNames) -join ', ')), so prepare won't touch it."
+        }
+        $holds = if ($task) { Find-TaskVM $task }
+        if ($VM -and $holds -and $holds -ne $VM) { throw "$(Format-Task $task) holds '$holds', not '$VM'." }
+        $name = if ($VM) { $VM } elseif ($holds) { $holds }
+        elseif ($task -and $Force) {
+            throw "$(Format-Task $task) holds no VM on $(Get-PCLabel), so there's nothing of its to prepare. 'vmtest begin' it first, or name the VM with -VM."
+        } elseif ($Force) {
+            throw "'prepare -Force' remakes a VM's Clean, so it has to say which: give -VM, or run it for the task that holds the VM."
+        } else { Get-PrimaryName }
         $script:CurrentVM = $name
         $vm = Get-TestVM
-        $held = Get-VmTestLock
-        if ($held -and -not ($task -and $task.Checkpoint -eq $held.checkpoint) -and -not $Force) {
-            throw "'$name' is in use by $($held.repo) / $($held.branch). Prepare reboots it, so wait until that task runs 'vmtest save' or 'vmtest end'."
-        }
-        if ($held -and -not ($task -and $task.Checkpoint -eq $held.checkpoint)) {
-            Set-TakenNote -Lock $held -By ([pscustomobject]@{ Repo = 'vmtest prepare'; Branch = '-Force' }) -How 'prepare'
-        }
         if ((Test-Checkpoint $script:CleanCheckpoint) -and -not $Force) {
             throw "'$name' already has a Clean checkpoint. Use -Force to replace it."
         }
+        $v = Assert-MayDestroy -VMName $name -Task $task -Force:$Force -Action "'prepare' restarts '$name' and makes its state the new Clean"
+        if ($v.Lost -and -not ($task -and $v.Lock.checkpoint -eq $task.Checkpoint)) { Set-TakenNote -Lock $v.Lock -By ([pscustomobject]@{ Repo = 'vmtest prepare'; Branch = '-Force' }) -How 'prepare' }
         Set-TestVMSettings
         if ($vm.State -ne 'Running') { Start-VM -Name $vm.Name }
         Initialize-TestVM
@@ -950,7 +1087,7 @@ function Invoke-VmTestPreparePool {
             } elseif ($complete -and -not $Force) {
                 $notes += "'$n' is made from an older Clean. 'vmtest prepare -Pool -Force' remakes it."
             } elseif (Get-VmTestLock $n) {
-                $notes += "'$n' is in use by $((Get-VmTestLock $n).repo) / $((Get-VmTestLock $n).branch), so it wasn't remade."
+                $notes += "'$n' is in use by $(Format-Task (Get-VmTestLock $n)), so it wasn't remade."
             } elseif ($saved) {
                 # Remaking it would delete these, and they're often a task's only saved state.
                 $notes += ("'$n' has saved state for other tasks ($($saved -join ', ')), so it wasn't remade. " +
@@ -970,7 +1107,7 @@ function Invoke-VmTestPreparePool {
             $later = @()
             foreach ($n in $todo) {
                 $held = Get-VmTestLock $n
-                if ($held) { $later += "'$n' was taken by $($held.repo) / $($held.branch) meanwhile, so it wasn't remade."; continue }
+                if ($held) { $later += "'$n' was taken by $(Format-Task $held) meanwhile, so it wasn't remade."; continue }
                 Remove-PoolClone $n
                 $go += $n
             }
@@ -1054,8 +1191,8 @@ function Remove-PoolClone {
     param([Parameter(Mandatory)][string]$Name)
     $vm = Get-VM -Name $Name -ErrorAction SilentlyContinue
     $dir = Join-Path (Join-Path (Get-VMHost).VirtualHardDiskPath 'vmtest') $Name
-    $held = Get-VmTestLock $Name
-    if ($held) { throw "'$Name' is in use by $($held.repo) / $($held.branch), so it won't be deleted." }
+    # No task deletes a pool copy and there's no -Force here, so any task holding it keeps it.
+    Assert-MayDestroy -VMName $Name -Action "Remaking the pool copy '$Name' deletes it" | Out-Null
     if ($vm) {
         if (-not "$($vm.Notes)".StartsWith($script:CloneNote)) { throw "'$Name' wasn't made by vmtest, so it won't be deleted." }
         if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
@@ -1113,7 +1250,12 @@ function Select-VMForTask {
         return @{ VM = $pick; Elsewhere = $elsewhere }
     }
     if ($stale -and -not $FreeOnly) { return @{ VM = $stale[0]; Stale = $Locks[$stale[0].Name] } }
-    if ($Force -and $held -and -not $FreeOnly) { return @{ VM = $held[0]; Forced = $Locks[$held[0].Name] } }
+    # -Force restores over another task's VM, losing its unsaved state: only where the one rule
+    # allows that (Get-DestroyVerdict), which is never from a session that may still be open.
+    if ($Force -and -not $FreeOnly) {
+        $pick = @($held | Where-Object { (Get-DestroyVerdict -VMName $_.Name -Task $Task -Force).Allowed })[0]
+        if ($pick) { return @{ VM = $pick; Forced = $Locks[$pick.Name] } }
+    }
 
     # Nothing to give: say why, and when that changes.
     $lines = @()
@@ -1124,7 +1266,7 @@ function Select-VMForTask {
     }
     foreach ($v in $held) {
         $l = $Locks[$v.Name]
-        $lines += "'$($v.Name)' is in use by $($l.repo) / $($l.branch) since $(Format-Since $l.since), last used $(Format-Duration ((Get-Date) - (Get-LastActivity $l))) ago."
+        $lines += "'$($v.Name)' is in use by $(Format-Task $l) since $(Format-Since $l.since), last used $(Format-Duration ((Get-Date) - (Get-LastActivity $l))) ago."
     }
     # The VM that becomes idle enough to take soonest, if any ever does (see Get-StaleTime).
     $first = @($held | ForEach-Object { [pscustomobject]@{ Name = $_.Name; At = Get-StaleTime $Locks[$_.Name] } } |
@@ -1132,6 +1274,7 @@ function Select-VMForTask {
     if ($first) {
         $lines += "If '$($first.Name)' is still idle at $(Format-Since $first.At.ToString('s')), the next 'vmtest begin' saves it for its task and takes it."
     }
+    if ($Force -and $held) { $lines += "-Force only takes a VM from a session that has closed, and each of these may still be in use." }
     $lines += "Wait with 'vmtest begin -Wait', or ask the user."
     throw (New-BusyError ($lines -join ' '))
 }
@@ -1171,33 +1314,34 @@ function Start-TaskOnVM {
         foreach ($v in $pool) { $locks[$v.Name] = Get-VmTestLock $v.Name }
         foreach ($v in $pool) { Use-TestVM $v.Name { Repair-TaskCheckpoint $Task.Checkpoint $Task.Legacy } }
         $mine = @($pool | Where-Object { $locks[$_.Name] -and $locks[$_.Name].checkpoint -eq $Task.Checkpoint })[0]
-        # A session holding a VM for another task has most likely run this from the wrong folder.
+        # A session holding a VM for another task has most likely run this from the wrong folder,
+        # unless this task has a name: a session running jobs side by side (subagents, say) names
+        # each one with -Task, and each gets its own VM.
         $other = @(Get-SessionLocks | Where-Object { $_.checkpoint -ne $Task.Checkpoint })[0]
-        if (-not $mine -and $other -and -not $Force) {
-            throw ("This session already holds '$($other.vm)' for $($other.repo) / $($other.branch), and this is $($Task.Repo) / $($Task.Branch). " +
-                "vmtest takes the task from the folder it runs in ($(Get-CallerFolder)), so run it from that repo's folder. " +
-                "To start testing a second task, 'vmtest save' (or 'vmtest end') the first one from its folder first.")
+        # -Force doesn't change this: it only ever means "a closed session's VM may be lost".
+        if (-not $mine -and $other -and -not $Task.Name) {
+            throw (Get-SecondVMMessage -Other $other -Task $Task)
         }
         if ($mine -and $VM -and $mine.Name -ne $VM) {
-            throw "$($Task.Repo) / $($Task.Branch) already has '$($mine.Name)'. Run 'vmtest save' first, then 'vmtest begin -VM $VM'."
+            throw "$(Format-Task $Task) already has '$($mine.Name)'. Run 'vmtest save' first, then 'vmtest begin -VM $VM'."
         }
 
         $note = ''
         if ($mine) {
             # This task already has the VM: carry on from wherever it is, never restore over it.
-            # Another open session on the same task keeps it, unless it has left it idle or -Force.
+            # Another open session on the same task keeps it unless it has left it idle (nothing is
+            # lost: this carries on from where it is). -Force doesn't take it from an open session.
             $held = $locks[$mine.Name]
             $takeOver = -not (Test-SameHolder $held)
             $stale = Test-LockStale $held
-            if ($takeOver -and -not $Force -and -not $stale) { Assert-NotOtherSession $held $Task }
+            if ($takeOver -and -not $stale) { Assert-NotOtherSession $held $Task }
             $script:CurrentVM = $mine.Name
             if (-not (Test-RoomToStart $mine)) {
                 throw (New-BusyError "This task has '$($mine.Name)', but $(Get-PCLabel) has $(Format-GB (Get-HostFreeMemoryBytes)) of memory free, not enough to start it.")
             }
             if ($takeOver) {
                 $why = if (-not (Test-HolderOpen $held)) { 'a session that has closed' }
-                elseif ($stale) { "an open session that left it unused for $(Format-Duration ((Get-Date) - (Get-LastActivity $held)))" }
-                else { 'an open session, with -Force' }
+                else { "an open session that left it unused for $(Format-Duration ((Get-Date) - (Get-LastActivity $held)))" }
                 $note = " This session took it over from $why."
                 Set-VmTestLock -Task $Task
             } elseif (-not $held.pid -and (Get-CurrentHolder)) {
@@ -1218,12 +1362,12 @@ function Start-TaskOnVM {
             $target = $choice.VM
             if ($choice.Stale) {
                 $s = $choice.Stale
-                $note = " $($s.repo) / $($s.branch) had held it unused for $(Format-Duration ((Get-Date) - (Get-LastActivity $s))), so its state was saved first; 'vmtest begin' there carries on from it."
+                $note = " $(Format-Task $s) had held it unused for $(Format-Duration ((Get-Date) - (Get-LastActivity $s))), so its state was saved first; 'vmtest begin$(if ($s.task) { " -Task $($s.task)" })' there carries on from it."
                 Save-TaskState -Checkpoint $s.checkpoint -VMName $target.Name
                 Set-TakenNote -Lock $s -By $Task -How 'idle'
             } elseif ($choice.Forced) {
                 Set-TakenNote -Lock $choice.Forced -By $Task -How 'force'
-                $note = " It was taken from $($choice.Forced.repo) / $($choice.Forced.branch) with -Force; that task's unsaved state is lost."
+                $note = " It was taken from $(Format-Task $choice.Forced) with -Force; that task's unsaved state is lost."
             } elseif ($choice.Elsewhere) {
                 $note = " This task's checkpoint is on '$($choice.Elsewhere.Name)', which is busy, so this started from Clean. Saving here replaces that checkpoint."
             }
@@ -1239,7 +1383,7 @@ function Start-TaskOnVM {
         $session = New-GuestSession
         try { Install-GuestAgent -Session $session } finally { Remove-PSSession $session }
         Set-TaskActivity $Task
-        "The test VM '$(Get-VMName)' is ready for $($Task.Repo) / $($Task.Branch), started from $from.$note"
+        "The test VM '$(Get-VMName)' is ready for $(Format-Task $Task), started from $from.$note"
     }
 }
 
@@ -1371,13 +1515,13 @@ function Invoke-VmTestSave {
     Use-VmTestMutex {
         $name = Assert-LockedBy $task
         Save-TaskState -Checkpoint $task.Checkpoint -VMName $name
-        "Saved the test VM '$name' as '$($task.Checkpoint)' and released it. 'vmtest begin' on this branch picks up from here."
+        "Saved the test VM '$name' as '$($task.Checkpoint)' and released it. 'vmtest begin$(if ($task.Name) { " -Task $($task.Name)" })' on this branch picks up from here."
     }
 }
 
 function Invoke-VmTestEnd {
     # The task is merged: drop its checkpoints, and put the VM it holds back to Clean. -Force with
-    # -VM resets that VM even when another task holds it.
+    # -VM resets that VM when another task holds it, but only one whose session has closed.
     param([string]$Repo, [string]$Branch, [string]$VM, [switch]$Force)
     $script:CurrentVM = $null
     $task = Resolve-Task -Repo $Repo -Branch $Branch
@@ -1387,12 +1531,12 @@ function Invoke-VmTestEnd {
         $mine = Find-TaskVM $task
         if ($VM -and @(Get-PoolNames) -notcontains $VM) { throw "'$VM' isn't one of the pool's test VMs: $((Get-PoolNames) -join ', ')." }
         if ($VM -and $mine -and $VM -ne $mine) { throw "This task holds '$mine', not '$VM'. Run 'vmtest end' without -VM." }
-        # Only -Force with -VM resets a VM another open session on this task is using, and that session gets a note.
-        $mineLock = if ($mine) { Get-VmTestLock $mine }
-        if ($mine -and -not ($Force -and $VM)) { Assert-NotOtherSession $mineLock $task }
-        $resetOther = $mine -and -not (Test-SameHolder $mineLock) -and (Test-HolderOpen $mineLock)
-        $reset = if ($mine) { $mine } elseif ($Force) { if ($VM) { $VM } else { Get-PrimaryName } }
-        $evicted = if ($reset -and $reset -ne $mine) { Get-VmTestLock $reset }
+        # The VM to put back: the one this task holds, or with -Force the one -VM names. Never a
+        # VM by default: -Force alone once meant the first VM, whoever had it.
+        $reset = if ($mine) { $mine } elseif ($Force -and $VM) { $VM }
+        elseif ($Force) { throw "This task holds no VM here, so -Force has nothing of its own to reset. Name the VM to reset with -VM." }
+        # Asked before anything is deleted; the one rule decides whose VM this may reset.
+        $verdict = if ($reset) { Assert-MayDestroy -VMName $reset -Task $task -Force:$Force -Action "'end' puts '$reset' back to Clean" }
         foreach ($name in $had) { if ($name -ne $reset) { Use-TestVM $name { Remove-TestCheckpoint $task.Checkpoint } } }
         $what = if ($had) { "Removed '$($task.Checkpoint)' from $(($had | ForEach-Object { "'$_'" }) -join ' and ')." } else { 'There was no checkpoint for this task.' }
         if (-not $reset) { Clear-TakenNote $task; return "$what This task held no test VM, so none was reset." }
@@ -1402,9 +1546,13 @@ function Invoke-VmTestEnd {
         Restore-TestCheckpoint $script:CleanCheckpoint
         Clear-VmTestLock
         Clear-TakenNote $task
-        if ($evicted) { Set-TakenNote -Lock $evicted -By $task -How 'force' }
-        if ($resetOther) { Set-TakenNote -Lock $mineLock -By $task -How 'reset' }
-        $lost = if ($evicted) { " It was in use by $($evicted.repo) / $($evicted.branch), whose unsaved state is lost." } else { '' }
+        # Another task's state lost gets a note for that task. This task's own VM, from a session
+        # that closed, needs none: this task is the one ending.
+        $lost = ''
+        if ($verdict.Lost -and $verdict.Lock.checkpoint -ne $task.Checkpoint) {
+            Set-TakenNote -Lock $verdict.Lock -By $task -How 'force'
+            $lost = " It was in use by $(Format-Task $verdict.Lock), whose unsaved state is lost."
+        }
         "$what Put '$reset' back to '$script:CleanCheckpoint' and freed it.$lost"
     }
 }
@@ -1431,7 +1579,7 @@ function Get-VmTestStatus {
             $place = Get-HolderPlace $held
             $session = if ($place -like '*counts as open') { ", by a Claude session$place" }
             elseif ($open) { ", by a Claude session$place that is open" } elseif ($open -eq $false) { ", by a Claude session$place that has closed" } else { '' }
-            "in use by $($held.repo) / $($held.branch) since $(Format-Since $held.since), last used $(Format-Duration $idle) ago$session" +
+            "in use by $(Format-Task $held) since $(Format-Since $held.since), last used $(Format-Duration $idle) ago$session" +
                 $(if (Test-LockStale $held) { '; idle long enough that the next begin with no free VM saves it and takes it' } else { '' })
         } else { 'free' }
         $checkpoints = Use-TestVM $name { Get-CheckpointNames }
@@ -1693,7 +1841,11 @@ function Invoke-VmTestOnHost {
     $task = $null
     $taskError = $null
     try { $task = Resolve-Task -Repo $params.Repo -Branch $params.Branch } catch { $taskError = $_.Exception.Message }
-    if ($task) { $params.Repo = $task.Repo; $params.Branch = $task.Branch }
+    if ($task) {
+        $params.Repo = $task.Repo; $params.Branch = $task.Branch
+        # The task's name goes along too, whether it came from -Task or VMTEST_TASK here.
+        if ($task.Name) { $params.Task = $task.Name } else { $params.Remove('Task') }
+    }
     # Routed: one of several PCs vmtest is choosing among, so a quick no is better. Otherwise
     # it's VMTEST_HOST, the only PC this command can use, so it waits longer for its name.
     $session = New-HostSession -ComputerName $computer -Patient:(-not $Routed)
@@ -1952,10 +2104,10 @@ function Get-VmTestWhere {
         $taken = Get-TakenNote $task
     }
     $others = @(Get-SessionLocks | Where-Object { -not $task -or $_.checkpoint -ne $task.Checkpoint } |
-            ForEach-Object { [pscustomobject]@{ vm = $_.vm; repo = $_.repo; branch = $_.branch } })
+            ForEach-Object { [pscustomobject]@{ vm = $_.vm; repo = $_.repo; branch = $_.branch; task = "$($_.task)" } })
     # Strings, never 'nothing': in Windows PowerShell, a function's empty result turns into {} in JSON.
     [pscustomobject]@{
-        computer = $env:COMPUTERNAME; repo = [string]$(if ($task) { $task.Repo }); branch = [string]$(if ($task) { $task.Branch }); taskError = [string]$taskError
+        computer = $env:COMPUTERNAME; repo = [string]$(if ($task) { $task.Repo }); branch = [string]$(if ($task) { $task.Branch }); task = [string]$(if ($task) { $task.Name }); taskError = [string]$taskError
         vms = $existing.Count; free = $free.Count; holds = [string]$holds; checkpointOn = @($checkpointOn | ForEach-Object { "$_" }); taken = [bool]$taken; session = $others
     }
 }
@@ -1964,12 +2116,12 @@ function Get-VmTestWhere {
 function Format-Where {
     param([Parameter(Mandatory)]$Where, [Parameter(Mandatory)][string]$Label)
     if ($Where.taskError) { return "${Label}: $($Where.taskError)" }
-    $task = "$($Where.repo) / $($Where.branch)"
+    $task = Format-Task $Where
     $lines = @()
     if ($Where.holds) { $lines += "$task holds '$($Where.holds)' on $Label." }
     $saved = @($Where.checkpointOn | Where-Object { $_ -ne $Where.holds })
     if ($saved) { $lines += "$task has a saved checkpoint on $(($saved | ForEach-Object { "'$_'" }) -join ' and ') on $Label." }
-    foreach ($o in @($Where.session)) { $lines += "This session holds '$($o.vm)' on $Label for $($o.repo) / $($o.branch)." }
+    foreach ($o in @($Where.session)) { $lines += "This session holds '$($o.vm)' on $Label for $(Format-Task $o)." }
     $lines += "$Label has $($Where.free) of its $($Where.vms) test VMs free."
     $lines
 }
@@ -1986,6 +2138,11 @@ function Invoke-VmTestLocally {
             'begin' { Invoke-VmTestBegin -Repo $p.Repo -Branch $p.Branch -VM $p.VM -Force:([bool]$p.Force) -FreeOnly:([bool]$p.FreeOnly) }
             'end' { Invoke-VmTestEnd -Repo $p.Repo -Branch $p.Branch -VM $p.VM -Force:([bool]$p.Force) }
             'status' { Get-VmTestStatus }
+            'cleanup' {
+                if ($p.Json) { Get-VmTestCheckpointList | ConvertTo-Json -Compress -Depth 5 }
+                elseif ($p.CleanupList) { Remove-VmTestCheckpoints -Json $p.CleanupList }
+                else { throw "vmtest can't run 'cleanup' this way." }
+            }
             'where' { Get-VmTestWhere -Repo $p.Repo -Branch $p.Branch | ConvertTo-Json -Compress -Depth 4 }
             default { throw "vmtest can't run '$Command' this way." }
         }
@@ -2052,11 +2209,18 @@ function Invoke-VmTestRouted {
         $p[$k] = if ($v -is [System.Management.Automation.SwitchParameter]) { $v.IsPresent } else { $v }
     }
     $p.Remove('Command')
+    # A delete list is cleanup's own, sent straight to the PC with the VMs (Invoke-VmTestCleanup);
+    # one that arrives here was typed, and is never passed on.
+    if ($p.ContainsKey('CleanupList')) { throw "-CleanupList is for vmtest's own use. Run 'vmtest cleanup', then 'vmtest cleanup -Apply'." }
     $chosen = Resolve-HostName -HostName $p.HostName -Hosts $Hosts
     $p.Remove('HostName')
     $here = [pscustomobject]@{ Here = $true }
     $done = { param($o, $c) [pscustomobject]@{ Here = $false; Output = @($o); ExitCode = [int]$c } }
 
+    if ($Command -eq 'cleanup' -and -not $p.Json) {
+        $shown = @(if ($chosen) { $chosen } else { $Hosts })
+        return & $done @(Invoke-VmTestCleanup -Hosts $shown -Apply:([bool]$p.Apply) -NoFetch:([bool]$p.NoFetch)) 0
+    }
     if ($Command -eq 'status') {
         $shown = @(if ($chosen) { $chosen } else { $Hosts })
         $out = @("Test VMs on $($shown.Count) PC$(if ($shown.Count -ne 1) { 's' }): $(($shown | ForEach-Object { Format-HostLabel $_ }) -join ' and ').")
@@ -2071,6 +2235,24 @@ function Invoke-VmTestRouted {
     }
     # Setting up a PC's VMs: this PC's, or the one -HostName names.
     if ($Command -eq 'prepare') {
+        # Prepare works on the VM a task holds, on whichever PC that is. The task may be named
+        # (-Repo, -Branch, -Task) or come from the folder; either way it never falls back to some
+        # PC's first VM, which once remade another session's VM as Clean. A 'prepare -Force' for no
+        # task has to say both where and which.
+        if (-not $chosen -and -not $p.Pool) {
+            $named = [bool]($p.Repo -or $p.Branch -or (Get-TaskName))
+            $task = $null
+            if ($named) { $task = Resolve-Task -Repo $p.Repo -Branch $p.Branch } else { try { $task = Resolve-Task } catch {} }
+            if ($task) { $chosen = Find-TaskHost -Task $task -Hosts $Hosts -HoldersOnly }
+            if ($chosen) { $p.Repo = $task.Repo; $p.Branch = $task.Branch }
+            elseif ($task -and $p.Force) {
+                throw "$(Format-Task $task) holds no VM on any PC, so there's nothing of its to prepare. 'vmtest begin' it first, or name the PC with -HostName and the VM with -VM."
+            } elseif ($p.Force) {
+                throw "'prepare -Force' remakes a VM's Clean, so it has to say which: give -HostName and -VM, or run it for the task that holds the VM."
+            }
+        }
+        # With -HostName, that PC's own prepare makes the same checks: the task from here (sent
+        # along) says which VM, else -VM must.
         if (-not $chosen -and $Hosts -notcontains 'local') {
             if ($Hosts.Count -ne 1 -or (Test-LocalTestVMs)) {
                 throw "Say which PC to prepare: -HostName $(@(@($Hosts) + @(if (Test-LocalTestVMs) { 'local' })) -join ' or -HostName ')."
@@ -2092,7 +2274,7 @@ function Invoke-VmTestRouted {
             $all = @(Get-WhereEverywhere -Hosts @(if ($chosen) { $chosen } else { $Hosts }) -Task $task)
             if ($p.Json) { return & $done @($all | ConvertTo-Json -Compress -Depth 5) 0 }
             $out = @()
-            if (-not @($all | Where-Object { $_.Where -and $_.Where.holds })) { $out += "$($task.Repo) / $($task.Branch) doesn't hold a test VM on any PC." }
+            if (-not @($all | Where-Object { $_.Where -and $_.Where.holds })) { $out += "$(Format-Task $task) doesn't hold a test VM on any PC." }
             foreach ($w in $all) { $out += if ($w.Where) { Format-Where -Where $w.Where -Label (Format-HostLabel $w.Host) } else { $w.Note } }
             return & $done $out 0
         }
@@ -2168,20 +2350,18 @@ function Start-RoutedBegin {
     $reachable = @($all | Where-Object { $_.Where })
     $unreachable = @($all | Where-Object { -not $_.Where } | ForEach-Object { $_.Note })
     $holder = @($reachable | Where-Object { $_.Where.holds })[0]
-    # One VM per session, across every PC: a session holding one for another task has most likely
-    # run this from the wrong folder.
-    if (-not $holder -and -not $p.Force) {
+    # One VM per unnamed task, across every PC: a session holding one for another task has most
+    # likely run this from the wrong folder. A named task (-Task) is work meant to run alongside.
+    if (-not $holder -and -not $Task.Name) {
         foreach ($w in $reachable) {
             $o = @($w.Where.session)[0]
             if ($o) {
-                return & $fail $false ("vmtest begin failed: This session already holds '$($o.vm)' on $(Format-HostLabel $w.Host) for $($o.repo) / $($o.branch), and this is $($Task.Repo) / $($Task.Branch). " +
-                    "vmtest takes the task from the folder it runs in ($((Get-Location).Path)), so run it from that repo's folder. " +
-                    "To start testing a second task, 'vmtest save' (or 'vmtest end') the first one from its folder first.")
+                return & $fail $false ("vmtest begin failed: " + (Get-SecondVMMessage -Other $o -Task $Task -Place " on $(Format-HostLabel $w.Host)" -Folder (Get-Location).Path))
             }
         }
     }
     if ($holder -and $Chosen -and $holder.Host -ne $Chosen) {
-        return & $fail $false "vmtest begin failed: $($Task.Repo) / $($Task.Branch) already has '$($holder.Where.holds)' on $(Format-HostLabel $holder.Host). Run 'vmtest save' first, then 'vmtest begin -HostName $Chosen'."
+        return & $fail $false "vmtest begin failed: $(Format-Task $Task) already has '$($holder.Where.holds)' on $(Format-HostLabel $holder.Host). Run 'vmtest save' first, then 'vmtest begin -HostName $Chosen'."
     }
     $tries = @()
     $withMine = @()
@@ -2279,8 +2459,244 @@ function Invoke-RoutedEnd {
     [pscustomobject]@{ Here = $false; Output = $out; ExitCode = $code }
 }
 
+# ---- cleanup: checkpoints of finished tasks ----------------------------------------------------
+#
+# A task's checkpoint stays on its VM until the task runs 'vmtest end', and a task whose branch
+# merged without an 'end' leaves tens of GB behind. 'vmtest cleanup' finds them: on each PC with
+# VMs it lists the pool VMs' task checkpoints, here it asks git (and gh, if it's there) whether each
+# one's branch is finished, and with -Apply it deletes those on the PC that has them. It only ever
+# looks at checkpoints vmtest made ('task ...') on the pool's VMs: never Clean, never a checkpoint
+# made by hand, never a VM outside the pool.
+
+# This PC's part, for 'cleanup -Json': every task checkpoint on the pool's VMs, whose it is if a
+# record says, and whether a task holds it now. Plus the free space where the VMs' disks are.
+function Get-VmTestCheckpointList {
+    $script:CurrentVM = $null
+    $items = @()
+    $locks = @{}
+    foreach ($n in Get-PoolNames) { $l = Get-VmTestLock $n; if ($l) { $locks[$n] = $l } }
+    $heldCheckpoints = @($locks.Values | ForEach-Object { $_.checkpoint })
+    foreach ($n in Get-PoolNames) {
+        $vm = Get-VM -Name $n -ErrorAction SilentlyContinue
+        if (-not $vm) { continue }
+        foreach ($cp in @(Get-VMSnapshot -VMName $n -ErrorAction SilentlyContinue)) {
+            $c = "$($cp.Name)"
+            if ($c -notlike 'task *') { continue }
+            $r = Get-TaskRecord $c
+            # When it was last saved, as UTC, to set against when a pull request merged.
+            $created = if ($cp.CreationTime) { ([datetime]$cp.CreationTime).ToUniversalTime().ToString('o') } else { '' }
+            $items += [pscustomobject]@{
+                vm = $n; vmState = "$($vm.State)"; checkpoint = $c; created = $created
+                repo = [string]$(if ($r) { $r.repo }); branch = [string]$(if ($r) { $r.branch }); task = [string]$(if ($r) { $r.task })
+                held = [bool]($heldCheckpoints -contains $c)
+                vmHeldBy = [string]$(if ($locks[$n]) { Format-Task $locks[$n] })
+            }
+        }
+    }
+    [pscustomobject]@{ computer = $env:COMPUTERNAME; freeBytes = [int64](Get-VmDiskFreeBytes); items = @($items) }
+}
+
+function Get-VmDiskFreeBytes {
+    try {
+        $path = (Get-VMHost).VirtualHardDiskPath
+        $drive = Get-PSDrive -Name $path.Substring(0, 1) -PSProvider FileSystem
+        [int64]$drive.Free
+    } catch { [int64]-1 }
+}
+
+# This PC's part, for 'cleanup -CleanupList <json>' (sent only by cleanup -Apply): delete the
+# checkpoints named, each only if it is still a task checkpoint on a pool VM, saved at the same
+# time as when cleanup decided, no task holds it, and its VM isn't running (deleting a checkpoint
+# merges its disk, which would slow a test in progress; the next cleanup gets it).
+function Remove-VmTestCheckpoints {
+    param([Parameter(Mandatory)][string]$Json)
+    $script:CurrentVM = $null
+    # Only 'cleanup' itself sends this, after deciding which are finished; typed by hand it would
+    # skip that decision.
+    if (-not $env:VMTEST_ON_HOST -and -not $env:VMTEST_ROUTED) {
+        throw "-CleanupList is for vmtest's own use. Run 'vmtest cleanup', then 'vmtest cleanup -Apply'."
+    }
+    # Windows PowerShell's ConvertFrom-Json hands back an array as one object; the pipe unrolls it.
+    $wanted = @($Json | ConvertFrom-Json | ForEach-Object { $_ })
+    Use-VmTestMutex {
+        $pool = @(Get-PoolNames)
+        $held = @($pool | ForEach-Object { Get-VmTestLock $_ } | Where-Object { $_ } | ForEach-Object { $_.checkpoint })
+        foreach ($w in $wanted) {
+            $label = "'$($w.checkpoint)' on '$($w.vm)'"
+            if ($pool -notcontains $w.vm) { "Left $label alone: '$($w.vm)' isn't one of the pool's VMs."; continue }
+            if ("$($w.checkpoint)" -notlike 'task *') { "Left $label alone: vmtest didn't make it."; continue }
+            if ($held -contains $w.checkpoint) { "Left $label alone: its task holds a VM now."; continue }
+            $vm = Get-VM -Name $w.vm -ErrorAction SilentlyContinue
+            if (-not $vm) { "Left $label alone: there's no such VM."; continue }
+            if ("$($vm.State)" -eq 'Running') { "Left $label for now: '$($w.vm)' is running, and deleting a checkpoint merges its disk under the test. Run cleanup again later."; continue }
+            $now = @(Get-VMSnapshot -VMName $w.vm -ErrorAction SilentlyContinue | Where-Object { "$($_.Name)" -eq "$($w.checkpoint)" })
+            if (-not $now) { "$label was already gone."; Clear-TaskRecord $w.checkpoint; continue }
+            # The decision was about the checkpoint as it was then. Saved again since (a 'save' replaces
+            # it with a new one of the same name), it may hold new work, so it waits for the next cleanup.
+            $then = [datetime]::MinValue
+            $sameTime = $now.Count -eq 1 -and $now[0].CreationTime -and $w.created -and
+                ($(if ($w.created -is [datetime]) { $then = $w.created; $true } else { [datetime]::TryParse("$($w.created)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$then) })) -and
+                ([datetime]$now[0].CreationTime).ToUniversalTime().Ticks -eq $then.ToUniversalTime().Ticks
+            if (-not $sameTime) {
+                "Left $label alone: it was saved again after cleanup looked at it. Run cleanup again."; continue
+            }
+            Use-TestVM $w.vm { Remove-TestCheckpoint $w.checkpoint }
+            Clear-TaskRecord $w.checkpoint
+            $t = Get-TakenPath $w.checkpoint
+            if (Test-Path $t) { Remove-Item $t -Force }
+            "Deleted $label."
+        }
+    }
+}
+
+# Where the repos live, to ask git about a task's branch: VMTEST_REPOS, else the folder the current
+# repo's main checkout is in.
+function Get-ReposRoot {
+    if ($env:VMTEST_REPOS) { return $env:VMTEST_REPOS }
+    $common = Invoke-GitQuietly rev-parse --path-format=absolute --git-common-dir
+    if ($common -and (Split-Path $common -Leaf) -eq '.git') { return Split-Path (Split-Path $common) }
+    $top = Invoke-GitQuietly rev-parse --show-toplevel
+    if ($top) { return Split-Path $top }
+}
+
+# Every branch name a repo knows, local and on origin (after one fetch that drops deleted ones),
+# and each one's tip.
+function Get-RepoBranches {
+    param([Parameter(Mandatory)][string]$Path, [switch]$NoFetch)
+    if (-not $NoFetch) { Invoke-GitQuietly -C $Path fetch --prune --quiet origin | Out-Null }
+    $tips = @{}
+    foreach ($line in @(Invoke-GitQuietly -C $Path for-each-ref --format='%(objectname) %(refname)' refs/heads refs/remotes/origin)) {
+        $sha, $ref = "$line" -split ' ', 2
+        $name = $ref -replace '^refs/heads/', '' -replace '^refs/remotes/origin/', ''
+        if (-not $name -or $name -eq 'HEAD') { continue }
+        if (-not $tips[$name]) { $tips[$name] = @() }
+        $tips[$name] += $sha
+    }
+    $default = "$(Invoke-GitQuietly -C $Path symbolic-ref --short refs/remotes/origin/HEAD)" -replace '^origin/', ''
+    if (-not $default) { $default = if ($tips['main']) { 'main' } elseif ($tips['master']) { 'master' } else { '' } }
+    [pscustomobject]@{ Tips = $tips; Default = $default }
+}
+
+# Pull requests from GitHub, through gh in the repo's folder: those from one branch, or (no
+# -Branch) the most recent merged ones. Nothing when gh isn't there or can't answer, so nothing
+# counts as finished then.
+function Get-PullRequests {
+    param([Parameter(Mandatory)][string]$Path, [string]$Branch)
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { return $null }
+    $ErrorActionPreference = 'Continue'
+    $fields = 'number,state,headRefName,headRefOid,mergedAt,isCrossRepository,headRepositoryOwner'
+    Push-Location $Path
+    try {
+        $global:LASTEXITCODE = 0
+        $text = if ($Branch) { & gh pr list --head $Branch --state all --limit 50 --json $fields 2>$null }
+        else { & gh pr list --state merged --limit 300 --json $fields 2>$null }
+        if ($LASTEXITCODE -ne 0) { return $null }
+        $all = @(($text -join "`n") | ConvertFrom-Json | ForEach-Object { $_ })
+        # Every answer says whether it came from a fork; one that doesn't isn't the answer asked for.
+        if (@($all | Where-Object { $null -eq $_.PSObject.Properties['isCrossRepository'] })) { return $null }
+        # Only pull requests from this repo's own branches: a fork's branch can have the same name,
+        # and its merge says nothing about the branch here.
+        # An empty list is an answer; $null is none.
+        , @($all | Where-Object { -not $_.isCrossRepository })
+    } catch { $null } finally { Pop-Location }
+}
+
+# Whether one task checkpoint's work is finished, and why. Only with plain evidence: a pull request
+# from its branch merged after the checkpoint was last saved, none still open, and the branch (if
+# it's still anywhere) with nothing beyond what merged. A branch that's merely gone or merely
+# contains no new commits proves nothing: it may live on another PC, or hold work not yet
+# committed. Anything short of that is kept, with the reason.
+function Get-CheckpointVerdict {
+    param([Parameter(Mandatory)]$Item, [string]$ReposRoot, [hashtable]$Cache = @{}, [switch]$NoFetch)
+    $repo = $Item.repo
+    $branch = $Item.branch
+    $keep = { param($why) [pscustomobject]@{ Finished = $false; Why = $why; Repo = $repo; Branch = $branch; Task = $Item.task } }
+    $done = { param($why) [pscustomobject]@{ Finished = $true; Why = $why; Repo = $repo; Branch = $branch; Task = $Item.task } }
+    if (-not $repo) {
+        # No record (made before vmtest kept them). Only an unnamed task's name, 'task <repo>
+        # <branch> <hash>', can be read back; a named task's can't.
+        $parts = "$($Item.checkpoint)" -split ' '
+        if ($parts.Count -eq 4 -and $parts[-1] -match '^[0-9a-f]{6}$') { $repo = $parts[1] }
+        else { return & $keep "there's no record of whose it is, and its name can't say" }
+    }
+    $saved = [datetime]::MinValue
+    if (-not $Item.created -or -not [datetime]::TryParse("$($Item.created)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$saved)) {
+        return & $keep "it can't tell when it was saved"
+    }
+    if (-not $ReposRoot) { return & $keep "it can't tell where the repos are; set VMTEST_REPOS" }
+    $path = Join-Path $ReposRoot $repo
+    if (-not (Test-Path (Join-Path $path '.git'))) { return & $keep "there's no $repo repo in $ReposRoot to ask" }
+    if (-not $Cache[$path]) { $Cache[$path] = Get-RepoBranches -Path $path -NoFetch:$NoFetch }
+    $b = $Cache[$path]
+    if (-not $branch) {
+        # Which branch makes this name: one here or on origin, else one a merged pull request came from.
+        $branch = @($b.Tips.Keys | Where-Object { (ConvertTo-TaskCheckpointName $repo $_) -eq $Item.checkpoint })[0]
+        if (-not $branch) {
+            $key = "merged:$path"
+            if (-not $Cache.ContainsKey($key)) { $Cache[$key] = Get-PullRequests -Path $path }
+            if ($null -eq $Cache[$key]) { return & $keep "its branch isn't here or on origin, and gh isn't there to look for it" }
+            $branch = @($Cache[$key] | ForEach-Object { $_.headRefName } | Where-Object { $_ -and (ConvertTo-TaskCheckpointName $repo $_) -eq $Item.checkpoint })[0]
+            if (-not $branch) { return & $keep "no branch of $repo here, on origin, or in its recent pull requests makes this name" }
+        }
+    }
+    if ($b.Default -and $branch -eq $b.Default) { return & $keep "it's on $branch, which never finishes" }
+    $prs = Get-PullRequests -Path $path -Branch $branch
+    if ($null -eq $prs) { return & $keep "gh isn't there to say whether $branch merged" }
+    if (@($prs | Where-Object { $_.state -eq 'OPEN' })) { return & $keep "$branch has an open pull request" }
+    $merged = @($prs | Where-Object { $_.state -eq 'MERGED' -and $_.mergedAt -and ([datetime]$_.mergedAt).ToUniversalTime() -gt $saved.ToUniversalTime() } |
+            Sort-Object { [datetime]$_.mergedAt } -Descending)
+    if (-not $merged) { return & $keep "no pull request from $branch has merged since this was saved" }
+    $tips = @($b.Tips[$branch])
+    $pr = $merged[0]
+    if ($tips) {
+        $ahead = @($tips | Where-Object { $_ -ne $pr.headRefOid })
+        if ($ahead) { return & $keep "$branch has commits since pull request #$($pr.number) merged" }
+        return & $done "pull request #$($pr.number) from $branch merged after this was saved, and the branch has nothing since"
+    }
+    & $done "pull request #$($pr.number) from $branch merged after this was saved, and the branch is deleted"
+}
+
+# 'vmtest cleanup [-Apply]': across every PC vmtest uses. Without -Apply it only says what it would do.
+function Invoke-VmTestCleanup {
+    param([string[]]$Hosts = @('local'), [switch]$Apply, [switch]$NoFetch)
+    $root = Get-ReposRoot
+    $cache = @{}
+    $out = @()
+    foreach ($h in $Hosts) {
+        $label = Format-HostLabel $h
+        $r = Invoke-VmTestAt -HostName $h -Command 'cleanup' -Parameters @{ Json = $true }
+        $json = @($r.Output | Where-Object { "$_".TrimStart().StartsWith('{') })[-1]
+        $list = $null
+        if ($r.ExitCode -eq 0 -and $json) { try { $list = $json | ConvertFrom-Json } catch { } }
+        if (-not $list) { $out += "On ${label}: couldn't list its checkpoints. $(@($r.Output) -join ' ')"; continue }
+        $count = @($list.items).Count
+        $free = if ([int64]$list.freeBytes -ge 0) { "$(Format-GB $list.freeBytes) free where the VMs' disks are" } else { "free space unknown" }
+        $out += "On ${label}: $count task checkpoint$(if ($count -ne 1) { 's' }); $free."
+        $go = @()
+        foreach ($i in @($list.items)) {
+            $v = Get-CheckpointVerdict -Item $i -ReposRoot $root -Cache $cache -NoFetch:$NoFetch
+            $who = if ($v.Branch) { Format-Task ([pscustomobject]@{ repo = $v.Repo; branch = $v.Branch; task = $v.Task }) } elseif ($v.Repo) { $v.Repo } else { 'unknown' }
+            if ($i.held) { $out += "  Keep '$($i.checkpoint)' on '$($i.vm)' ($who): its task holds a VM now."; continue }
+            if (-not $v.Finished) { $out += "  Keep '$($i.checkpoint)' on '$($i.vm)' ($who): $($v.Why)."; continue }
+            $out += "  $(if ($Apply) { 'Delete' } else { 'Would delete' }) '$($i.checkpoint)' on '$($i.vm)' ($who): $($v.Why)."
+            # When it was saved goes along: one saved again since this decision isn't deleted.
+            $go += [pscustomobject]@{ vm = $i.vm; checkpoint = $i.checkpoint; created = $i.created }
+        }
+        if ($Apply -and $go) {
+            $d = Invoke-VmTestAt -HostName $h -Command 'cleanup' -Parameters @{ CleanupList = (ConvertTo-Json @($go) -Compress) }
+            $out += @($d.Output | ForEach-Object { "  $_" })
+            $after = Invoke-VmTestAt -HostName $h -Command 'cleanup' -Parameters @{ Json = $true }
+            $j = @($after.Output | Where-Object { "$_".TrimStart().StartsWith('{') })[-1]
+            if ($j) { try { $out += "  Now $(Format-GB ($j | ConvertFrom-Json).freeBytes) free there." } catch { } }
+        }
+    }
+    if (-not $Apply) { $out += "Nothing was deleted. 'vmtest cleanup -Apply' deletes the ones marked 'Would delete'." }
+    $out
+}
+
 Export-ModuleMember -Function Get-VmTestConfig, Get-PoolNames, ConvertTo-TaskCheckpointName, Resolve-Task, Get-VmTestLock,
     Set-VmTestLock, Clear-VmTestLock, Assert-LockedBy, Assert-TaskHasVM, Find-TaskVM, Invoke-GuestAgent, Invoke-VmTestPrepare,
     Invoke-VmTestBegin, Invoke-VmTestDeploy, Invoke-VmTestPush, Invoke-VmTestRun, Invoke-VmTestShot, Select-VMToLookAt,
     Invoke-VmTestSave, Invoke-VmTestEnd, Get-VmTestStatus, Test-ForwardToHost, Invoke-VmTestOnHost, Install-VmTestHost,
-    Add-VmTestHostNetwork, Get-VmTestHosts, Invoke-VmTestRouted, Get-VmTestWhere, Format-Where, Assert-HostNameHere
+    Add-VmTestHostNetwork, Get-VmTestHosts, Invoke-VmTestRouted, Get-VmTestWhere, Format-Where, Assert-HostNameHere,
+    Invoke-VmTestCleanup, Get-VmTestCheckpointList, Remove-VmTestCheckpoints, Format-Task
