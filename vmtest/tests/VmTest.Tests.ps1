@@ -1392,12 +1392,16 @@ Describe 'cleanup' {
             $env:VMTEST_REPOS = $repos
             try {
                 Mock -ModuleName VmTest Invoke-VmTestAt { Invoke-VmTestLocally -Command $Command -Parameters $Parameters }
-                $dry = @(Invoke-VmTestCleanup -Hosts @('local') -NoFetch) -join "`n"
+                $d = Invoke-VmTestCleanup -Hosts @('local') -NoFetch
+                $d.ExitCode | Should Be 0
+                $dry = @($d.Output) -join "`n"
                 $dry | Should Match "Would delete '$([regex]::Escape($done.Checkpoint))'"
                 $dry | Should Match "Keep '$([regex]::Escape($open.Checkpoint))'"
                 $dry | Should Match '2 task checkpoints;'
                 (FakeVM $first).Checkpoints.Count | Should Be 3
-                $wet = @(Invoke-VmTestCleanup -Hosts @('local') -NoFetch -Apply) -join "`n"
+                $w = Invoke-VmTestCleanup -Hosts @('local') -NoFetch -Apply
+                $w.ExitCode | Should Be 0
+                $wet = @($w.Output) -join "`n"
                 $wet | Should Match 'Deleted'
                 (FakeVM $first).Checkpoints -join '|' | Should Be "Clean|$($open.Checkpoint)"
             } finally { Remove-Item Env:\VMTEST_REPOS }
@@ -1422,14 +1426,24 @@ Describe 'cleanup' {
         }
         It 'keeps a finished-looking checkpoint whose task holds a VM on another PC' {
             Use-TwoPCs
-            $out = @(Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -Apply -NoFetch) -join "`n"
+            $r = Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -Apply -NoFetch
+            $r.ExitCode | Should Be 0
+            $out = @($r.Output) -join "`n"
             $out | Should Match 'its task holds a VM now'
             @($global:CleanupCalls | Where-Object { $_ -like '*CleanupList*' }).Count | Should Be 0
         }
         It "deletes nothing anywhere when a PC can't be asked which tasks hold a VM there" {
             Use-TwoPCs -HostBDown
-            $out = @(Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -Apply -NoFetch) -join "`n"
+            $r = Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -Apply -NoFetch
+            # A refused -Apply fails, and doesn't suggest running -Apply.
+            $r.ExitCode | Should Be 1
+            $out = @($r.Output) -join "`n"
             $out | Should Match "Nothing will be deleted: HOSTB couldn't be asked"
+            $out | Should Not Match "'vmtest cleanup -Apply' deletes"
+            # The routed form passes the failure on as its exit code.
+            (Invoke-VmTestRouted -Command 'cleanup' -Parameters @{ Apply = $true; NoFetch = $true } -Hosts @('local', 'HOSTB')).ExitCode | Should Be 1
+            # Without -Apply, a PC that can't be listed is reported but isn't a refusal.
+            (Invoke-VmTestCleanup -Hosts @('local', 'HOSTB') -NoFetch).ExitCode | Should Be 0
             @($global:CleanupCalls | Where-Object { $_ -like '*CleanupList*' }).Count | Should Be 0
         }
         Remove-Variable -Scope Global CleanupDone, CleanupHostBDown, CleanupCalls -ErrorAction SilentlyContinue
@@ -1515,6 +1529,42 @@ Describe 'making the pool' {
         { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } | Should Throw 'has saved state'
         (FakeVM $second).Checkpoints -contains $t.Checkpoint | Should Be $true
         $env:VMTEST_POOL = '1'
+    }
+    It 'marks its refusals, so prepare -Pool can tell them from a real failure' {
+        $env:VMTEST_POOL = '2'
+        try {
+            Use-FakePool @{ $env:VMTEST_VM = (New-FakeVM); $second = (New-FakeVM -Checkpoints 'Clean', 'task Other work 000000' -Notes 'vmtest pool VM') }
+            Mock -ModuleName VmTest Remove-VM { throw 'must not be called' }
+            $err = $null
+            try { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } catch { $err = $_ }
+            $err.Exception.Data['vmtestKeep'] | Should Be $true
+            Use-FakePool @{ $env:VMTEST_VM = (New-FakeVM); $second = (New-FakeVM -Notes 'vmtest pool VM') }
+            Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -VMName $second -Force
+            $err = $null
+            try { InModuleScope VmTest { Remove-PoolClone "$env:VMTEST_VM-2" } } catch { $err = $_ }
+            $err.Exception.Data['vmtestKeep'] | Should Be $true
+        } finally {
+            Clear-VmTestLock -VMName $second
+            $env:VMTEST_POOL = '1'
+        }
+    }
+    It "fails when deleting a copy fails, rather than call it a change since it first looked" {
+        $env:VMTEST_POOL = '2'
+        try {
+            Use-FakePool @{ $env:VMTEST_VM = (New-FakeVM); $second = (New-FakeVM -Notes 'vmtest pool VM, made from x') }
+            Clear-VmTestLock -VMName $second
+            # Hyper-V failing partway, as Remove-VM does when a disk is in use.
+            Mock -ModuleName VmTest Remove-PoolClone { throw 'The disk is in use by another process.' }
+            Mock -ModuleName VmTest Export-VMSnapshot { throw 'must not be called' }
+            $err = $null
+            $out = $null
+            try { $out = Invoke-VmTestPrepare -Pool -Force } catch { $err = $_ }
+            Assert-MockCalled -ModuleName VmTest Remove-PoolClone -Times 1 -Exactly -Scope It
+            $err | Should Not BeNullOrEmpty
+            $err.Exception.Message | Should Match 'The disk is in use'
+            "$err $out" | Should Not Match 'changed after this run first looked'
+            Assert-MockCalled -ModuleName VmTest Export-VMSnapshot -Times 0 -Exactly -Scope It
+        } finally { $env:VMTEST_POOL = '1' }
     }
     It 'uses an earlier copy of the same Clean again, but never a half-made one' {
         $r = Join-Path $TestDrive 'bases'
@@ -2452,11 +2502,22 @@ Describe 'several PCs (VMTEST_HOSTS)' {
             }
             (Invoke-Routed 'end' @{ Force = $true }).Output -join ' ' | Should Match "-Force wasn't used: this task holds no VM"
         }
-        It "end keeps the note of where when a PC can't be reached, and says to run it again" {
+        It "end does nothing anywhere when a PC can't be reached, unless -HostName names the PC" {
             Reset-Placed
             InModuleScope VmTest { Set-PlacedHost -Task (Resolve-Task -Repo 'Mine' -Branch 'x') -HostName 'HOSTB' }
-            Use-World @{ local = @{ Where = (New-Where -Holds $first) } }
+            # HOSTB may hold the task's VM for a session still using it, so this PC's checkpoint stays too.
+            Use-World @{ local = @{ Where = (New-Where -CheckpointOn $first) } }
             $r = Invoke-Routed 'end'
+            $r.ExitCode | Should Be 1
+            @($global:AtCalls | Where-Object { $_ -like '* end' }).Count | Should Be 0
+            $r.Output -join '|' | Should Match "vmtest end did nothing: HOSTB couldn't be reached"
+            $r.Output -join '|' | Should Match "Couldn't reach HOSTB: it's off\."
+            $r.Output -join '|' | Should Match 'give -HostName'
+            InModuleScope VmTest { Get-PlacedHost (Resolve-Task -Repo 'Mine' -Branch 'x') } | Should Be 'HOSTB'
+            # Named, it ends on that PC only, and still keeps the note of where until HOSTB is reached.
+            $r = Invoke-Routed 'end' @{ HostName = 'local' }
+            $r.ExitCode | Should Be 0
+            @($global:AtCalls | Where-Object { $_ -like '* end' }) -join '|' | Should Be 'local end'
             $r.Output -join '|' | Should Match "Couldn't reach HOSTB: it's off\. Any checkpoint this task has there is still there"
             InModuleScope VmTest { Get-PlacedHost (Resolve-Task -Repo 'Mine' -Branch 'x') } | Should Be 'HOSTB'
         }

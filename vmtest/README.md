@@ -379,8 +379,11 @@ the router, run `-AddNetwork` again.
   different PCs can have the same name, so name the PC too when you tell someone which VM.
 - vmtest notes which PC each task's VM is on in `%LOCALAPPDATA%\vmtest\placed-*.json`, so commands
   go straight there. If the note is out of date, it asks the other PCs. `end` removes it.
-- A PC that can't be reached is skipped, and the output says so. `end` leaves the task's checkpoint
-  there; run `end` again once it's back.
+- A PC that can't be reached is skipped, and the output says so. `end` is the exception: that PC
+  may hold the task's VM for a session still using it, so `end` deletes nothing on any PC and exits
+  with an error. Run it again once every PC can be reached, or give `-HostName` to end the task on
+  one PC only; the other PC's checkpoint stays until `end` reaches it.
+- `cleanup -Apply` likewise deletes nothing, and exits with an error, if any PC can't be listed.
 - The task is still named from the repo and branch of the folder you run vmtest in, here.
 - Files on this PC are copied to the host first, then into the VM as usual: the folder or file for
   `deploy`, the file for `push`, and the script for `run -ScriptFile`. The copies on the host are

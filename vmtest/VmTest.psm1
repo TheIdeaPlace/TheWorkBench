@@ -466,8 +466,17 @@ function Get-DestroyVerdict {
 function Assert-MayDestroy {
     param([Parameter(Mandatory)][string]$VMName, $Task, [switch]$Force, [switch]$NoForce, [Parameter(Mandatory)][string]$Action)
     $v = Get-DestroyVerdict -VMName $VMName -Task $Task -Force:$Force -NoForce:$NoForce
-    if (-not $v.Allowed) { throw "$Action, so it won't: $($v.Why)" }
+    if (-not $v.Allowed) { throw (New-KeepException "$Action, so it won't: $($v.Why)") }
     $v
+}
+
+# A deliberate refusal to destroy something, marked so a caller that carries on past refusals
+# (prepare -Pool) can tell it from a real failure, which it must not swallow.
+function New-KeepException {
+    param([Parameter(Mandatory)][string]$Message)
+    $e = [System.InvalidOperationException]::new($Message)
+    $e.Data['vmtestKeep'] = $true
+    $e
 }
 
 # ---- what each task's checkpoint is for --------------------------------------------------------
@@ -1116,7 +1125,13 @@ function Invoke-VmTestPreparePool {
             foreach ($n in $todo) {
                 $held = Get-VmTestLock $n
                 if ($held) { $later += "'$n' was taken by $(Format-Task $held) meanwhile, so it wasn't remade."; continue }
-                try { Remove-PoolClone $n } catch { $later += "$($_.Exception.Message) It changed after this run first looked, so it wasn't remade."; continue }
+                # Only a deliberate refusal (held, or has saved state) means it changed since the first
+                # look; anything else, such as Remove-VM failing, is a real failure and stops the run.
+                try { Remove-PoolClone $n }
+                catch {
+                    if (-not $_.Exception.Data['vmtestKeep']) { throw }
+                    $later += "$($_.Exception.Message) It changed after this run first looked, so it wasn't remade."; continue
+                }
                 $go += $n
             }
             $base = $null
@@ -1207,7 +1222,7 @@ function Remove-PoolClone {
         # saved state. Checked here, where the deleting happens, under the main lock: a task can
         # begin and save on a copy between 'prepare -Pool' planning and doing.
         $saved = @(Use-TestVM $Name { Get-CheckpointNames } | Where-Object { $_ -ne $script:CleanCheckpoint })
-        if ($saved) { throw "'$Name' has saved state ($($saved -join ', ')), so it won't be deleted." }
+        if ($saved) { throw (New-KeepException "'$Name' has saved state ($($saved -join ', ')), so it won't be deleted.") }
         if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
         Remove-VM -VM $vm -Force
     }
@@ -2236,7 +2251,8 @@ function Invoke-VmTestRouted {
 
     if ($Command -eq 'cleanup' -and -not $p.Json) {
         $shown = @(if ($chosen) { $chosen } else { $Hosts })
-        return & $done @(Invoke-VmTestCleanup -Hosts $shown -Apply:([bool]$p.Apply) -NoFetch:([bool]$p.NoFetch)) 0
+        $c = Invoke-VmTestCleanup -Hosts $shown -Apply:([bool]$p.Apply) -NoFetch:([bool]$p.NoFetch)
+        return & $done $c.Output $c.ExitCode
     }
     if ($Command -eq 'status') {
         $shown = @(if ($chosen) { $chosen } else { $Hosts })
@@ -2445,6 +2461,16 @@ function Start-RoutedBegin {
 function Invoke-RoutedEnd {
     param([Parameter(Mandatory)]$Task, [Parameter(Mandatory)][hashtable]$Parameters, [Parameter(Mandatory)][string[]]$Hosts, [string]$Chosen)
     $all = @(Get-WhereEverywhere -Hosts $Hosts -Task $Task)
+    # A PC that can't be reached may be the one holding the task's VM, for a session still using
+    # it. Then the task isn't ending, and the checkpoints elsewhere may be that session's saved
+    # state, so nothing is deleted anywhere, the same as cleanup. -HostName says which PC is meant.
+    $missed = @($all | Where-Object { -not $_.Where })
+    if ($missed -and -not $Chosen) {
+        $out = @("vmtest end did nothing: $(($missed | ForEach-Object { Format-HostLabel $_.Host }) -join ' and ') couldn't be reached, and it may hold this task's VM for a session still using it, so no PC's checkpoints for this task were deleted.")
+        $out += @($missed | ForEach-Object { $_.Note })
+        $out += "Run 'vmtest end' again once every PC can be reached, or give -HostName to end it on one PC only."
+        return [pscustomobject]@{ Here = $false; Output = $out; ExitCode = 1 }
+    }
     $targets = @($all | Where-Object { $_.Where -and ($_.Where.holds -or @($_.Where.checkpointOn).Count) } | ForEach-Object { $_.Host })
     if ($Parameters.VM -or $Chosen) {
         # -VM names a VM on one PC: the one -HostName names, else where the task is.
@@ -2541,6 +2567,8 @@ function Get-VmDiskFreeBytes {
 # checkpoints named, each only if it is still a task checkpoint on a pool VM, saved at the same
 # time as when cleanup decided, no task holds it, and its VM isn't running (deleting a checkpoint
 # merges its disk, which would slow a test in progress; the next cleanup gets it).
+# It checks only this PC's locks: whether a task holds a VM on another PC was decided when cleanup
+# listed every PC, so a task that begins elsewhere after that isn't seen here (see Invoke-VmTestCleanup).
 function Remove-VmTestCheckpoints {
     param([Parameter(Mandatory)][string]$Json)
     $script:CurrentVM = $null
@@ -2690,6 +2718,13 @@ function Get-CheckpointVerdict {
 }
 
 # 'vmtest cleanup [-Apply]': across every PC vmtest uses. Without -Apply it only says what it would do.
+# Returns the lines to show and the exit code: 1 when -Apply was asked for and refused.
+#
+# There's a window between listing and deleting: "held anywhere" is worked out from the lists, and
+# when the delete list reaches a PC, that PC checks only its own locks again
+# (Remove-VmTestCheckpoints). A task that begins on another PC in between can lose an older
+# checkpoint of its own on this one. Its newest save is on the VM it now holds, and a checkpoint
+# saved again since the listing is kept, so what's lost is at most a stale copy.
 function Invoke-VmTestCleanup {
     param([string[]]$Hosts = @('local'), [switch]$Apply, [switch]$NoFetch)
     $root = Get-ReposRoot
@@ -2707,10 +2742,12 @@ function Invoke-VmTestCleanup {
         if ($r.ExitCode -eq 0 -and $json) { try { $list = $json | ConvertFrom-Json } catch { } }
         if ($list) { $lists[$h] = $list } else { $failed[$h] = @($r.Output) -join ' ' }
     }
+    $refused = $false
     $heldAnywhere = @($lists.Values | ForEach-Object { @($_.heldCheckpoints) + @($_.items | Where-Object { $_.held } | ForEach-Object { $_.checkpoint }) } | Where-Object { $_ })
     if ($Apply -and $failed.Count) {
         $out += "Nothing will be deleted: $(($failed.Keys | ForEach-Object { Format-HostLabel $_ }) -join ' and ') couldn't be asked which tasks hold a VM there. Run it again when every PC can be reached."
         $Apply = $false
+        $refused = $true
     }
     foreach ($h in $Hosts) {
         $label = Format-HostLabel $h
@@ -2737,8 +2774,9 @@ function Invoke-VmTestCleanup {
             if ($j) { try { $out += "  Now $(Format-GB ($j | ConvertFrom-Json).freeBytes) free there." } catch { } }
         }
     }
-    if (-not $Apply) { $out += "Nothing was deleted. 'vmtest cleanup -Apply' deletes the ones marked 'Would delete'." }
-    $out
+    if ($refused) { $out += "Nothing was deleted." }
+    elseif (-not $Apply) { $out += "Nothing was deleted. 'vmtest cleanup -Apply' deletes the ones marked 'Would delete'." }
+    [pscustomobject]@{ Output = @($out); ExitCode = [int]$refused }
 }
 
 Export-ModuleMember -Function Get-VmTestConfig, Get-PoolNames, ConvertTo-TaskCheckpointName, Resolve-Task, Get-VmTestLock,

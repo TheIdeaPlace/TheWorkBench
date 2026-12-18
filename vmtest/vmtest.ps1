@@ -164,7 +164,7 @@ if ($Command -ne 'host') {
 # parameters, and comes back with the same output and exit code.
 if ($Command -eq 'cleanup' -and -not $Json -and (Test-ForwardToHost)) {
     # Whether a task is finished is a question for the repos on this PC; the host only lists and deletes.
-    try { Invoke-VmTestCleanup -Hosts @($env:VMTEST_HOST) -Apply:$Apply -NoFetch:$NoFetch; exit 0 } catch { Show-Failure $_ }
+    try { $c = Invoke-VmTestCleanup -Hosts @($env:VMTEST_HOST) -Apply:$Apply -NoFetch:$NoFetch; $c.Output; exit $c.ExitCode } catch { Show-Failure $_ }
 }
 if ($Command -ne 'host' -and (Test-ForwardToHost)) {
     try {
@@ -227,7 +227,7 @@ try {
         'cleanup' {
             if ($Json) { Get-VmTestCheckpointList | ConvertTo-Json -Compress -Depth 5 }
             elseif ($CleanupList) { Remove-VmTestCheckpoints -Json $CleanupList }
-            else { Invoke-VmTestCleanup -Hosts @('local') -Apply:$Apply -NoFetch:$NoFetch }
+            else { $c = Invoke-VmTestCleanup -Hosts @('local') -Apply:$Apply -NoFetch:$NoFetch; $c.Output; $exitCode = $c.ExitCode }
         }
         'end' { Invoke-VmTestEnd -Repo $Repo -Branch $Branch -VM $VM -Force:$Force }
         'host' {

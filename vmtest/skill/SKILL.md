@@ -39,7 +39,8 @@ handles it; don't pick a PC yourself:
   exit codes are the same, and files and pictures are copied across for you.
 - `-HostName <computer>` (or `-HostName local`) keeps a command to one PC. Use it only when the user
   asks for a particular PC.
-- If a PC can't be reached, vmtest skips it and says so. If a message says there's no saved sign-in
+- If a PC can't be reached, vmtest skips it and says so. `end` and `cleanup -Apply` then delete
+  nothing anywhere and fail; run them again later rather than reaching for `-HostName`. If a message says there's no saved sign-in
   for a PC, give the user the command line it names to run in their own PowerShell window (it asks
   for a password, so you can't run it).
 
