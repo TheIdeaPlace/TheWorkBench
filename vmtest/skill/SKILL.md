@@ -39,7 +39,8 @@ handles it; don't pick a PC yourself:
   exit codes are the same, and files and pictures are copied across for you.
 - `-HostName <computer>` (or `-HostName local`) keeps a command to one PC. Use it only when the user
   asks for a particular PC.
-- If a PC can't be reached, vmtest skips it and says so. If a message says there's no saved sign-in
+- If a PC can't be reached, vmtest skips it and says so. `end` and `cleanup -Apply` then delete
+  nothing anywhere and fail; run them again later rather than reaching for `-HostName`. If a message says there's no saved sign-in
   for a PC, give the user the command line it names to run in their own PowerShell window (it asks
   for a password, so you can't run it).
 
@@ -58,14 +59,24 @@ hasn't been done. Tell the user rather than testing on their PC.
 Several sessions share a small pool of VMs. Each VM belongs to one task at a time, and vmtest
 records which Claude session took it.
 
-- **Never take a VM another session holds.** Don't use `-Force` on `begin` or `end`, delete lock
-  files, or run `end -VM` on a VM you don't hold, unless the user tells you to. Each of those
-  throws away the other session's unsaved work, and that session finds its VM gone.
-- **One session per branch.** Two sessions on the same repo and branch are the same task. While the
+- **Never take a VM another session holds.** Don't use `-Force` on `begin`, `end` or `prepare`,
+  delete lock files, or run `end -VM` on a VM you don't hold, unless the user tells you to.
+  vmtest refuses to destroy what a VM holds while its session may still be open, whatever the
+  task, even with `-Force`, and that includes this session's own other named tasks; `-Force` only
+  reaches a VM whose session has closed, and its unsaved work is still lost.
+- **`prepare` says which VM.** Give `prepare -Force` the task that holds the VM (`-Repo`, `-Branch`,
+  `-Task`), or `-VM` and, with several PCs, `-HostName`. It never falls back to a PC's first VM.
+- **One session per task.** Two sessions on the same repo and branch are the same task. While the
   first session is open, vmtest keeps the second off its VM. If you're the second, work on your own
   branch or worktree, or wait with `begin -Wait`; if that times out, ask the user.
-- **One VM per session.** `begin` won't give a session a second VM for another task; that's nearly
-  always the wrong folder. To move on to another task, `save` or `end` the first one from its folder.
+- **Jobs side by side get a VM each, by name.** A session that runs several VM jobs at once (its
+  subagents, say) gives each job its own task name: `-Task <name>` on every command of that job,
+  as in `begin -Task jaws` and `run ... -Task jaws`. Each named task holds its own VM, its own
+  checkpoint, and is saved and ended on its own. Names are short: letters, digits, `.`, `_` and `-`.
+  When you hand a job to a subagent, tell it its task name and to put it on every command.
+- **Otherwise, one VM per session.** Without `-Task`, `begin` won't give a session a second VM for
+  another task; that's nearly always the wrong folder. To move on to another task, `save` or `end`
+  the first one from its folder.
 - **Give the VM back when you stop using it.** `save` when you go off to other work for a while or
   wait on the user; `end` once the work has merged. A VM left idle is saved for its task and handed
   to a waiting one: after two hours once its session has closed, after eight while it's still open.
@@ -109,6 +120,16 @@ freedom stops at the VM itself.
 5. When you stop for now, run `save`. It keeps this task's VM state and frees the VM. Save
    whenever you'll be away from the VM for a while, such as waiting on the user, so others can use it.
 6. After this task's work has merged, run `end`. It deletes this task's checkpoints and puts its VM back to Clean.
+   A named task runs `end -Task <name>`.
+
+Checkpoints of tasks that never ran `end` fill the host's disk (tens of GB each). `cleanup` lists
+every task checkpoint and whether its work is finished: gh reports a pull request from its own
+branch (not a fork's) merged after the checkpoint was saved, none still open, and nothing on the
+branch since. A branch that's only deleted, or merged by git, doesn't count. It asks gh and git in
+the repos beside the current one (or under `VMTEST_REPOS`), and keeps anything it can't decide.
+Deleting saved VM state can't be undone, so run `cleanup` without `-Apply`, show the user its list,
+and run `cleanup -Apply` only once they agree. It never touches Clean, a checkpoint vmtest didn't
+make, one whose task holds a VM, one saved again since it looked, or one on a running VM.
 
 ## Questions about the VMs
 
@@ -163,6 +184,13 @@ The recipe (Python shown; the same shape works for .NET or Node):
   - Add `-Elevated` for per-machine installs, or to drive a window of a program running as administrator.
   - vmtest refuses, and says so, when you'd need it.
 - **`run` follows batch-file rules.** Write `%` as `%%`. Use `-ScriptFile file.ps1|.cmd` for long commands or tricky quoting.
+- **Programs that keep running.** Start them with `launch`. A program a `run` script starts with
+  `Start-Process` and leaves running keeps that run's output handle open: it no longer blocks later
+  runs, but it ends up with no console and its output goes nowhere. For a helper with no window,
+  start it from the script through WMI (`Invoke-CimMethod Win32_Process Create` with
+  `conhost.exe --headless powershell ...`), which gives it no handles of the run's.
+- **One command at a time per VM.** A new command stops whatever the VM's agent is still doing, so
+  don't send a second command to a VM while a long `run` is going there (from another job, say).
 - **`run` exit codes.** `run` exits with the command's own exit code. Anything a `run` starts may end along with it, so use `launch` for programs that should stay open.
 - **Text or ids starting with `-`.** PowerShell reads them as parameter names. Pass text as `-Target "-5"`, and ids as `id:-31984` (wxPython gives most controls negative ids).
 - **Menus.** Open one with keys (`keys "%f"`), then keep using `keys` to move and choose. `tree`, `windows` and every focus report show its items, with the highlighted one marked.

@@ -18,18 +18,19 @@ function Invoke-WithGuestSession([scriptblock]$Body) {
     try { & $Body $session } finally { Remove-PSSession $session; Remove-Module $m -ErrorAction SilentlyContinue }
 }
 
-# With VMTEST_HOST set, the task's VM is on that PC, and PowerShell Direct reaches it only from
-# there: so the session goes to the host, and from the host into the VM, as AIChat's visual probe
-# (tools/ui_probe_vm.ps1) does. $Body gets the host session, with the VM's session in the host's
-# $global:vmfilesGuest. Without this, setup-rig and clip failed with "doesn't hold a test VM",
-# because the VM's lock is kept on the host, not here. Only VMTEST_HOST is covered: with
-# VMTEST_HOSTS, or a host vmtest picks for itself from the network, these still look on this PC
-# (TheWorkBench #251).
-function Invoke-WithHostGuestSession([scriptblock]$Body) {
+# When the task's VM is on another PC, PowerShell Direct reaches it only from there: so the session
+# goes to that PC, and from there into the VM, as AIChat's visual probe (tools/ui_probe_vm.ps1)
+# does. $Body gets the host session, with the VM's session in the host's $global:vmfilesGuest.
+# Without this, setup-rig and clip failed with "doesn't hold a test VM", because the VM's lock is
+# kept on the PC that has the VM, not here.
+function Invoke-WithHostGuestSession([string]$ComputerName, [scriptblock]$Body) {
     $m = Import-Module (Get-VmTestModulePath) -Force -PassThru -DisableNameChecking
     try {
-        $checkpoint = (& $m { Resolve-Task }).Checkpoint
-        $hostSession = & $m { New-HostSession -ComputerName $env:VMTEST_HOST -Patient }
+        $task = & $m { Resolve-Task }
+        # Who is asking, and which of this PC's sessions are open, as vmtest's own forwarding sends:
+        # the host then checks this session may use the VM, as every vmtest command does there.
+        $environment = & $m { Get-ForwardEnvironment }
+        $hostSession = & $m { param($c) New-HostSession -ComputerName $c -Patient } $ComputerName
         $tool = & $m { Get-HostToolPath }
         # The host's copy of vmtest made current, as vmtest's own forwarding does before every
         # command: a call made on its own would otherwise import an older one, or none.
@@ -39,21 +40,23 @@ function Invoke-WithHostGuestSession([scriptblock]$Body) {
         throw
     } finally { Remove-Module $m -ErrorAction SilentlyContinue }
     try {
-        Invoke-Command -Session $hostSession -ArgumentList $tool, $checkpoint -ErrorAction Stop -ScriptBlock {
-            param($tool, $checkpoint)
+        Invoke-Command -Session $hostSession -ArgumentList $tool, $task, $environment -ErrorAction Stop -ScriptBlock {
+            param($tool, $task, $environment)
+            foreach ($k in $environment.Keys) { Set-Item "Env:\$k" $environment[$k] }
             $hm = Import-Module (Join-Path $tool 'VmTest.psm1') -Force -PassThru -DisableNameChecking
-            # vmtest's own lookup and guest session: its retry while PowerShell Direct isn't
-            # ready, and its messages for a VM that's off or an account it refuses.
+            # vmtest's own checks and guest session: the task must hold a VM there, for this
+            # session (another open session's VM is refused, as for any vmtest command), and it
+            # must be running. Then its retry while PowerShell Direct isn't ready, and its messages
+            # for an account it refuses.
             $global:vmfilesGuest = & $hm {
-                param($checkpoint)
-                $name = Find-TaskVM ([pscustomobject]@{ Checkpoint = $checkpoint })
-                if (-not $name) { throw "This task doesn't hold a test VM on $env:COMPUTERNAME. Run 'vmtest begin' first." }
+                param($task)
+                $name = Assert-LockedBy $task
                 Use-TestVM $name {
                     $vm = Get-TestVM
                     if ($vm.State -ne 'Running') { throw "The test VM '$name' is $($vm.State). Run 'vmtest begin' again." }
                     New-GuestSession
                 }
-            } $checkpoint
+            } $task
         }
         & $Body $hostSession
     } finally {
@@ -64,19 +67,40 @@ function Invoke-WithHostGuestSession([scriptblock]$Body) {
     }
 }
 
-function Test-RemoteTestVM {
+# The PC whose VM this task holds, found the way vmtest's own commands find it: VMTEST_HOST, or,
+# with several PCs (VMTEST_HOSTS, or PCs set up with 'vmtest host' on this network), the one that
+# says it holds the task's VM. Nothing when it's this PC, or no PC holds one (then the usual
+# "doesn't hold a test VM" comes from here). TheWorkBench #251.
+function Get-TaskVMHost {
     $m = Import-Module (Get-VmTestModulePath) -Force -PassThru -DisableNameChecking
-    try { & $m { Test-ForwardToHost } } finally { Remove-Module $m -ErrorAction SilentlyContinue }
+    try {
+        & $m {
+            if (Test-ForwardToHost) { return $env:VMTEST_HOST }
+            $hosts = @(Get-VmTestHosts)
+            if (-not $hosts) { return }
+            $task = Resolve-Task
+            if ($hosts -contains 'local' -and (Find-TaskVM $task)) { return }
+            $others = @($hosts | Where-Object { $_ -ne 'local' })
+            $placed = Get-PlacedHost $task
+            # Where vmtest last placed the task first: one PC to ask rather than all of them.
+            if ($placed -and $others -contains $placed) {
+                $found = Find-TaskHost -Task $task -Hosts @($placed) -HoldersOnly
+                if ($found) { return $found }
+            }
+            Find-TaskHost -Task $task -Hosts $others -HoldersOnly
+        }
+    } finally { Remove-Module $m -ErrorAction SilentlyContinue }
 }
 
 function Copy-FromTestVM {
     param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
-    if (-not (Test-RemoteTestVM)) {
+    $vmHost = Get-TaskVMHost
+    if (-not $vmHost) {
         Invoke-WithGuestSession { param($s) Copy-Item $Source -Destination $Destination -FromSession $s -Force }
         return
     }
     # Out of the VM to a folder on the host, then from the host to here.
-    Invoke-WithHostGuestSession {
+    Invoke-WithHostGuestSession $vmHost {
         param($h)
         # Under vmtest's own staging folder, which it sweeps of anything a day old.
         $stage = Invoke-Command -Session $h -ArgumentList $Source -ErrorAction Stop -ScriptBlock {
@@ -98,11 +122,12 @@ function Copy-FromTestVM {
 
 function Invoke-InTestVM {
     param([Parameter(Mandatory)][string]$Script)
-    if (-not (Test-RemoteTestVM)) {
+    $vmHost = Get-TaskVMHost
+    if (-not $vmHost) {
         Invoke-WithGuestSession { param($s) Invoke-Command -Session $s -ScriptBlock ([scriptblock]::Create($Script)) }
         return
     }
-    Invoke-WithHostGuestSession {
+    Invoke-WithHostGuestSession $vmHost {
         param($h)
         Invoke-Command -Session $h -ArgumentList $Script -ScriptBlock {
             param($text) Invoke-Command -Session $global:vmfilesGuest -ScriptBlock ([scriptblock]::Create($text))

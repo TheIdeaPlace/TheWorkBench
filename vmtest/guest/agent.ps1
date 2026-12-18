@@ -671,8 +671,13 @@ try {
             # running may be ended with it; 'launch' is the way to start a program that keeps running.
             $script = [string]$request.script
             if (-not (Test-Path $script -PathType Leaf)) { throw "There's no script at $script in the VM." }
-            $outFile = Join-Path $Root 'run.out'
-            # Start from an empty output file, so an earlier command's output can never be mistaken for this one's.
+            # Each run writes its own output file. A program an earlier run started and left running
+            # (Start-Process inside a script, say) inherits that run's output handle and keeps its file
+            # open; with one shared file, every later run failed until it was stopped. Earlier files
+            # are deleted when nothing holds them any more.
+            Get-ChildItem $Root -Filter 'run-*.out' -ErrorAction SilentlyContinue |
+                ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+            $outFile = Join-Path $Root "run-$([guid]::NewGuid().ToString('N')).out"
             Set-Content $outFile '' -Encoding ASCII
             $inner = if ($script -like '*.ps1') {
                 # A small wrapper turns off progress records (which come out as CLIXML when output is
