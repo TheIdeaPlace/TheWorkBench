@@ -117,6 +117,8 @@ and branch, for jobs that run side by side: each named task holds its own VM. Se
   - `begin` takes a free VM. If every VM is busy, it says who holds each one and when they last used it.
   - A task that has left its VM unused for `VMTEST_STALE_MINUTES` (two hours) is saved for it, not thrown away, and its VM goes to the waiting task. Its next `begin` carries on from that save.
   - While the Claude session holding the VM is still open, that wait is `VMTEST_OPEN_STALE_MINUTES` (eight hours) instead, since the session may just be busy with other work.
+  - To wait for a free VM without ever taking an idle one, set `VMTEST_STALE_MINUTES` to `0` for that
+    `begin -Wait`. It counts on every PC vmtest uses.
   - `-Force` takes a VM another task holds only once that task's session has closed, and anything
     it hadn't saved is lost. It never takes a VM from a session that may still be open.
   - Commands that change a VM wait for each other, so two sessions can't take the same one.
@@ -285,6 +287,17 @@ changed: tens of GB. `vmtest cleanup` lists them all, with what it would do and 
 - Only `cleanup -Apply` deletes. The list it sends to the PC with the VMs is its own: vmtest refuses
   one typed by hand, and never passes one on.
 
+### When the disk fills up
+
+Checkpoints and running VMs share one drive. If it runs out of space, Hyper-V pauses every running VM
+on it.
+
+- `begin` and `save` say so when less than 30 GB is free where the VMs' disks are, and when one of
+  them fails, its error says so too. They only warn: they still do what you asked.
+- `status` shows a VM Hyper-V paused this way as `PausedCritical`, with what to do: free up space on
+  that drive, then run `begin` from the task that holds it, which resumes it with its programs still
+  open.
+
 ### Keeping Clean up to date
 
 Clean doesn't get Windows updates by itself. To refresh it, use a throwaway task on the first VM:
@@ -392,6 +405,9 @@ the router, run `-AddNetwork` again.
 - Each command first checks that the host's copy of vmtest is the same as this one, and copies it
   over when it isn't. Don't edit the copy on the host; it's replaced.
 - Settings such as `VMTEST_POOL` and `VMTEST_RESERVE_GB` are the host's own. Set them on the host.
+- The idle limits, `VMTEST_STALE_MINUTES` and `VMTEST_OPEN_STALE_MINUTES`, go along with each command
+  when they're set on this PC, so `begin` follows the same limits on every PC. One that isn't set
+  here is the host's own.
 
 ### Locks across PCs
 

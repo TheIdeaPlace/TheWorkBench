@@ -70,6 +70,8 @@ function Use-FakePool {
         }
     }
     Mock -ModuleName VmTest Get-HostFreeMemoryBytes { $global:Fake.FreeMemory }
+    # Plenty of disk space, unless a test sets Fake.FreeDisk.
+    Mock -ModuleName VmTest Get-VmDiskFreeBytes { if ($null -ne $global:Fake.FreeDisk) { [int64]$global:Fake.FreeDisk } else { [int64]100GB } }
     # The guest side: signed in, agent installs fine.
     Mock -ModuleName VmTest Wait-GuestSignedIn {}
     Mock -ModuleName VmTest New-GuestSession { 'session' }
@@ -280,7 +282,7 @@ Describe 'begin' {
         Invoke-VmTestBegin -Repo 'r' -Branch 'b' | Should Match "this task's checkpoint"
         $global:Fake.Calls -contains "restore $($t.Checkpoint)" | Should Be $true
     }
-    foreach ($state in 'Running', 'Saved', 'Paused', 'Off') {
+    foreach ($state in 'Running', 'Saved', 'Paused', 'PausedCritical', 'Off') {
         It "never restores over the task's own VM when it is $state" {
             Use-FakeHyperV -Checkpoints 'Clean' -State $state
             Set-VmTestLock -Task (Resolve-Task -Repo 'r' -Branch 'b') -Force
@@ -288,6 +290,12 @@ Describe 'begin' {
             @($global:Fake.Calls | Where-Object { $_ -like 'restore*' }).Count | Should Be 0
             (FakeVM).State | Should Be 'Running'
         }
+    }
+    It 'resumes a VM Hyper-V paused for want of disk space, even with too little memory to start another' {
+        Use-FakePool -FreeGB 1 @{ $env:VMTEST_VM = (New-FakeVM -State 'PausedCritical') }
+        Set-VmTestLock -Task (Resolve-Task -Repo 'r' -Branch 'b') -Force
+        Invoke-VmTestBegin -Repo 'r' -Branch 'b' | Should Match 'the paused VM \(this task already had it\)'
+        $global:Fake.Calls -contains 'resume' | Should Be $true
     }
     It 'turns on Standard checkpoints so open programs survive' {
         Use-FakeHyperV -Checkpoints 'Clean' -CheckpointType 'Production'
@@ -395,6 +403,68 @@ Describe 'save and end' {
         $global:Fake.Checkpoints -contains $mine.Checkpoint | Should Be $false
         $global:Fake.Calls -contains 'restore Clean' | Should Be $true
         Get-VmTestLock | Should BeNullOrEmpty
+    }
+    Clear-VmTestLock
+    Remove-Item Env:\VMTEST_STATE
+}
+
+Describe 'low disk space' {
+    $env:VMTEST_STATE = Join-Path $TestDrive 'lowdisk'
+    $mine = Resolve-Task -Repo 'Mine' -Branch 'x'
+    $low = "^Low disk space: this PC has 12\.0 GB free where the test VMs' disks are"
+
+    It 'begin and save still work, and say so after their answer' {
+        Use-FakeHyperV; Clear-VmTestLock
+        $global:Fake.FreeDisk = 12GB
+        $out = @(Invoke-VmTestBegin -Repo 'Mine' -Branch 'x')
+        $out.Count | Should Be 2
+        $out[0] | Should Match 'is ready for Mine / x'
+        $out[1] | Should Match $low
+        $out = @(Invoke-VmTestSave -Repo 'Mine' -Branch 'x')
+        $out.Count | Should Be 2
+        $out[0] | Should Match 'and released it'
+        $out[1] | Should Match $low
+    }
+    foreach ($case in @(@('there is room', 30GB), @('the free space is unknown', -1))) {
+        It "say nothing about it when $($case[0])" {
+            Use-FakeHyperV; Clear-VmTestLock
+            $global:Fake.FreeDisk = $case[1]
+            @(Invoke-VmTestBegin -Repo 'Mine' -Branch 'x').Count | Should Be 1
+            @(Invoke-VmTestSave -Repo 'Mine' -Branch 'x').Count | Should Be 1
+        }
+    }
+    It 'a begin or save that fails says so in its error' {
+        Use-FakeHyperV; Clear-VmTestLock
+        $global:Fake.FreeDisk = 12GB
+        Set-VmTestLock -Task $mine -Force
+        Mock -ModuleName VmTest Checkpoint-VM { throw 'There is not enough space on the disk.' }
+        { Invoke-VmTestSave -Repo 'Mine' -Branch 'x' } | Should Throw 'There is not enough space on the disk. Low disk space: this PC has 12.0 GB free'
+        (Get-VmTestLock).repo | Should Be 'Mine'
+        Mock -ModuleName VmTest Wait-GuestSignedIn { throw 'It never signed in.' }
+        { Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' } | Should Throw 'It never signed in. Low disk space: this PC has 12.0 GB free'
+    }
+    It 'every VM being busy is still an error that -Wait waits out' {
+        Use-FakeHyperV
+        $global:Fake.FreeDisk = 12GB
+        Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -Force
+        $e = $null
+        try { Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' } catch { $e = $_.Exception }
+        $e.Data['vmtestBusy'] | Should Be $true
+        $e.Message | Should Not Match 'Low disk space'
+    }
+    It 'status says in plain words that Hyper-V paused a VM, and what to do' {
+        Use-FakeHyperV -State 'PausedCritical'
+        $global:Fake.FreeDisk = 0
+        Set-VmTestLock -Task $mine -Force
+        $s = (Get-VmTestStatus) -join "`n"
+        $s | Should Match "PausedCritical, in use by Mine / x"
+        $s | Should Match "Hyper-V paused this VM because it couldn't use its disk, most often because the drive is full \(0\.0 GB free there now\)"
+        $s | Should Match "Free up space there.*'vmtest cleanup'"
+        $s | Should Match "then 'vmtest begin' from Mine / x resumes it"
+        Clear-VmTestLock
+        (Get-VmTestStatus) -join "`n" | Should Match "No task holds it, so the next 'vmtest begin' to take it puts it back to a checkpoint"
+        Use-FakeHyperV -State 'Paused'
+        (Get-VmTestStatus) -join "`n" | Should Not Match 'Hyper-V paused this VM'
     }
     Clear-VmTestLock
     Remove-Item Env:\VMTEST_STATE
@@ -1780,6 +1850,52 @@ Describe 'another PC (VMTEST_HOST)' {
                 $global:HostRuns[0].Parameters.Task | Should Be 'jaws'
                 Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x'; Task = '' } | Out-Null
                 $global:HostRuns[1].Parameters.ContainsKey('Task') | Should Be $false
+            }
+            It "sends this PC's idle limits, 0 included, and leaves the host's own alone when none is set here" {
+                Use-FakeHost
+                $env:VMTEST_STALE_MINUTES = '0'; $env:VMTEST_OPEN_STALE_MINUTES = '30'; $env:VMTEST_RESERVE_GB = '9'
+                try { Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x' } | Out-Null }
+                finally { Remove-Item Env:\VMTEST_STALE_MINUTES, Env:\VMTEST_OPEN_STALE_MINUTES, Env:\VMTEST_RESERVE_GB }
+                $e = $global:HostRuns[0].Environment
+                $e.VMTEST_STALE_MINUTES | Should Be '0'
+                $e.VMTEST_OPEN_STALE_MINUTES | Should Be '30'
+                # How much memory the host keeps is about the host, so it stays the host's own.
+                $e.ContainsKey('VMTEST_RESERVE_GB') | Should Be $false
+                Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x' } | Out-Null
+                $e = $global:HostRuns[1].Environment
+                $e.ContainsKey('VMTEST_STALE_MINUTES') | Should Be $false
+                $e.ContainsKey('VMTEST_OPEN_STALE_MINUTES') | Should Be $false
+            }
+            It "a begin sent with VMTEST_STALE_MINUTES=0 leaves another task's idle VM on the host alone" {
+                # The host end for real: its environment and its begin, against the fake Hyper-V.
+                Use-FakeHost
+                Use-FakeHyperV
+                Mock -ModuleName VmTest Invoke-HostVmTest {
+                    $names = @($Environment.Keys | Where-Object { $_ -like 'VMTEST_*STALE_MINUTES' })
+                    $before = @{ VMTEST_STALE_MINUTES = $env:VMTEST_STALE_MINUTES; VMTEST_OPEN_STALE_MINUTES = $env:VMTEST_OPEN_STALE_MINUTES }
+                    # A new process on the host has only what was sent.
+                    foreach ($k in $before.Keys) { Set-Item "Env:\$k" '' }
+                    foreach ($k in $names) { Set-Item "Env:\$k" $Environment[$k] }
+                    try { @{ out = @(Invoke-VmTestBegin -Repo $Parameters.Repo -Branch $Parameters.Branch); code = 0 } }
+                    catch { @{ out = @($_.Exception.Message); code = 1 } }
+                    finally { foreach ($k in $before.Keys) { Set-Item "Env:\$k" "$($before[$k])" } }
+                }
+                Set-VmTestLock -Task (Resolve-Task -Repo 'Other' -Branch 'work') -Force
+                $p = InModuleScope VmTest { Get-LockPath }
+                $l = Get-Content $p -Raw | ConvertFrom-Json
+                $l.since = (Get-Date).AddHours(-20).ToString('s')
+                $l | ConvertTo-Json | Set-Content $p
+                $env:VMTEST_STALE_MINUTES = '0'
+                try { $r = Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x' } } finally { Remove-Item Env:\VMTEST_STALE_MINUTES -ErrorAction SilentlyContinue }
+                $r.ExitCode | Should Be 1
+                $r.Output -join ' ' | Should Match 'is in use by Other / work'
+                $global:Fake.Calls.Count | Should Be 0
+                (Get-VmTestLock).repo | Should Be 'Other'
+                # Without it, the host's default applies, and the same begin takes the VM.
+                $r = Invoke-VmTestOnHost -Command 'begin' -Parameters @{ Repo = 'Mine'; Branch = 'x' }
+                $r.ExitCode | Should Be 0
+                (Get-VmTestLock).repo | Should Be 'Mine'
+                Clear-VmTestLock
             }
             It "tries again to find the host when its name doesn't resolve, but not for long, and never retries a sign-in" {
                 Use-FakeHost

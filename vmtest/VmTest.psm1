@@ -16,6 +16,7 @@ $script:CleanCheckpoint = 'Clean'
 $script:MaxRunSeconds = 3600                   # the agent's scheduled task allows 65 minutes
 $script:CloneNote = 'vmtest pool VM'           # starts the Notes of every VM 'prepare -Pool' makes
 $script:CurrentVM = $null                      # the VM this command is working on
+$script:LowDiskBytes = 30GB                    # less free than this where the VMs' disks are gets a warning
 
 function Get-VmTestConfig {
     [pscustomobject]@{
@@ -114,7 +115,7 @@ function Get-HostFreeMemoryBytes { [int64](Get-CimInstance Win32_OperatingSystem
 # Whether this PC has the memory to start a VM and still keep its reserve. A running VM already has it.
 function Test-RoomToStart {
     param([Parameter(Mandatory)]$VM)
-    if ($VM.State -eq 'Running' -or $VM.State -eq 'Paused') { return $true }
+    if ("$($VM.State)" -in 'Running', 'Paused', 'PausedCritical') { return $true }
     (Get-HostFreeMemoryBytes) -ge ($VM.MemoryStartup + (Get-VmTestConfig).ReserveGB * 1GB)
 }
 
@@ -1314,7 +1315,7 @@ function Invoke-VmTestBegin {
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     $said = $false
     while ($true) {
-        try { return Start-TaskOnVM -Task $task -VM $VM -Force:$Force -FreeOnly:$FreeOnly }
+        try { return Add-LowDiskNote { Start-TaskOnVM -Task $task -VM $VM -Force:$Force -FreeOnly:$FreeOnly } }
         catch {
             if (-not $_.Exception.Data['vmtestBusy'] -or (Get-Date) -ge $deadline) { throw }
             if (-not $said) { Write-Host "Waiting: $($_.Exception.Message)"; $said = $true }
@@ -1382,7 +1383,8 @@ function Start-TaskOnVM {
             Set-TestVMSettings
             switch ($mine.State) {
                 'Running' { $from = 'the running VM (this task already had it)' }
-                'Paused' { Resume-VM -Name $mine.Name; $from = 'the paused VM (this task already had it)' }
+                # PausedCritical: Hyper-V paused it when the drive filled up. Its programs are still open.
+                { "$_" -in 'Paused', 'PausedCritical' } { Resume-VM -Name $mine.Name; $from = 'the paused VM (this task already had it)' }
                 'Saved' { Start-VM -Name $mine.Name; $from = 'where this task left it (the VM had been saved)' }
                 default { Start-VM -Name $mine.Name; $from = "a fresh start: the VM was $($mine.State), so its disk is as this task left it but open programs are gone" }
             }
@@ -1542,10 +1544,12 @@ function Invoke-VmTestSave {
     param([string]$Repo, [string]$Branch)
     $script:CurrentVM = $null
     $task = Resolve-Task -Repo $Repo -Branch $Branch
-    Use-VmTestMutex {
-        $name = Assert-LockedBy $task
-        Save-TaskState -Checkpoint $task.Checkpoint -VMName $name
-        "Saved the test VM '$name' as '$($task.Checkpoint)' and released it. 'vmtest begin$(if ($task.Name) { " -Task $($task.Name)" })' on this branch picks up from here."
+    Add-LowDiskNote {
+        Use-VmTestMutex {
+            $name = Assert-LockedBy $task
+            Save-TaskState -Checkpoint $task.Checkpoint -VMName $name
+            "Saved the test VM '$name' as '$($task.Checkpoint)' and released it. 'vmtest begin$(if ($task.Name) { " -Task $($task.Name)" })' on this branch picks up from here."
+        }
     }
 }
 
@@ -1617,6 +1621,13 @@ function Get-VmTestStatus {
         $checkpoints = Use-TestVM $name { Get-CheckpointNames }
         if ($checkpoints -notcontains $script:CleanCheckpoint) { $who += "; no Clean checkpoint yet, so it isn't handed out" }
         $lines += "'$name': $($vm.State), $who."
+        if ("$($vm.State)" -eq 'PausedCritical') {
+            $free = Get-VmDiskFreeBytes
+            $lines += "  Hyper-V paused this VM because it couldn't use its disk, most often because the drive is full" +
+                "$(if ($free -ge 0) { " ($(Format-GB $free) free there now)" }). Free up space there: 'vmtest cleanup' lists the checkpoints of finished tasks. " +
+                $(if ($held) { "Its programs are still open, so don't turn it off; then 'vmtest begin' from $(Format-Task $held) resumes it." }
+                else { "No task holds it, so the next 'vmtest begin' to take it puts it back to a checkpoint." })
+        }
         $lines += "  Checkpoints: " + $(if ($checkpoints) { $checkpoints -join ', ' } else { 'none' })
     }
     if (-not $any) { Get-TestVM -Name (Get-PrimaryName) | Out-Null }
@@ -1828,13 +1839,20 @@ function Get-LiveSessions {
 }
 
 # What the host's vmtest needs to know about this end: that it's on the host, who is asking, which
-# of this PC's sessions are open, and the folder the command was run from (for messages).
+# of this PC's sessions are open, the folder the command was run from (for messages), and the idle
+# limits set here. Those say whether this command may take another task's idle VM, so they belong to
+# the one asking: left out, a 'begin' with VMTEST_STALE_MINUTES=0 took idle VMs on the host by the
+# host's own limits. Settings about the host itself (its pool, the memory it keeps) stay its own.
 function Get-ForwardEnvironment {
     param([string]$TaskError, [switch]$Routed)
     $e = @{ VMTEST_ON_HOST = '1'; VMTEST_REMOTE_FOLDER = (Get-Location).Path }
     # From a command spread across several PCs: the host says 'every VM is busy' with exit code 75.
     if ($Routed) { $e.VMTEST_ROUTED = '1' }
     if ($TaskError) { $e.VMTEST_REMOTE_TASK_ERROR = $TaskError }
+    foreach ($name in 'VMTEST_STALE_MINUTES', 'VMTEST_OPEN_STALE_MINUTES') {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($value) { $e[$name] = $value }
+    }
     $me = Get-CurrentHolder
     if ($me) {
         $e.VMTEST_REMOTE_HOLDER = [pscustomobject]@{ pid = $me.pid; started = $me.started; session = $me.session; computer = $env:COMPUTERNAME } | ConvertTo-Json -Compress
@@ -2555,12 +2573,36 @@ function Get-VmTestCheckpointList {
     [pscustomobject]@{ computer = $env:COMPUTERNAME; freeBytes = [int64](Get-VmDiskFreeBytes); items = @($items); heldCheckpoints = @($heldCheckpoints) }
 }
 
+# -1 when it can't be measured.
 function Get-VmDiskFreeBytes {
     try {
         $path = (Get-VMHost).VirtualHardDiskPath
         $drive = Get-PSDrive -Name $path.Substring(0, 1) -PSProvider FileSystem
         [int64]$drive.Free
     } catch { [int64]-1 }
+}
+
+# A warning when the drive with the VMs' disks is nearly full, or nothing. Once it's full, Hyper-V
+# pauses every running VM on it, in the middle of whatever each task was testing.
+function Get-LowDiskNote {
+    $free = Get-VmDiskFreeBytes
+    if ($free -lt 0 -or $free -ge $script:LowDiskBytes) { return }
+    "Low disk space: $(Get-PCLabel) has $(Format-GB $free) free where the test VMs' disks are. If it runs out, Hyper-V pauses every running VM there. " +
+        "Tell the user. 'vmtest end' frees a merged task's space, and 'vmtest cleanup' lists the checkpoints of other finished tasks."
+}
+
+# Run a 'begin' or 'save', with that warning after its answer. When it fails, the warning goes in the
+# error, since a full drive may be why. 'Every VM is busy' is left as it is: -Wait expects it.
+function Add-LowDiskNote {
+    param([Parameter(Mandatory)][scriptblock]$Script)
+    try { & $Script }
+    catch {
+        if ($_.Exception.Data['vmtestBusy']) { throw }
+        $note = Get-LowDiskNote
+        if (-not $note) { throw }
+        throw (New-Object System.InvalidOperationException("$($_.Exception.Message) $note", $_.Exception))
+    }
+    Get-LowDiskNote
 }
 
 # This PC's part, for 'cleanup -CleanupList <json>' (sent only by cleanup -Apply): delete the

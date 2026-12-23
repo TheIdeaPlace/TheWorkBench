@@ -97,6 +97,8 @@ freedom stops at the VM itself.
      use `-Force` unless the user says so.
    - A task that has left its VM unused for two hours (eight while its session is still open) is
      saved for it and its VM handed on, so a wait never lasts forever.
+   - To wait without taking an idle VM from another task, set the limit to 0 for that command:
+     `$env:VMTEST_STALE_MINUTES = '0'` before `begin -Wait`. It counts on every PC.
    - If another open session on this repo and branch has the VM, `begin` says so. See "Sharing the
      VMs with other sessions".
    - It carries on from this task's last state, or starts from Clean. If it says this task's
@@ -130,6 +132,11 @@ the repos beside the current one (or under `VMTEST_REPOS`), and keeps anything i
 Deleting saved VM state can't be undone, so run `cleanup` without `-Apply`, show the user its list,
 and run `cleanup -Apply` only once they agree. It never touches Clean, a checkpoint vmtest didn't
 make, one whose task holds a VM, one saved again since it looked, or one on a running VM.
+
+`begin` and `save` warn when a PC is low on disk space, and `status` shows a VM as `PausedCritical` when
+Hyper-V paused it, most often because the drive filled up. Tell the user, naming the PC. Once there's
+space again, `begin` from the task that holds the VM resumes it with its programs still open. Don't
+turn it off or delete checkpoints to make room without asking.
 
 ## Questions about the VMs
 
