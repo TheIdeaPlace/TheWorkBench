@@ -2592,15 +2592,16 @@ function Get-LowDiskNote {
 }
 
 # Run a 'begin' or 'save', with that warning after its answer. When it fails, the warning goes in the
-# error, since a full drive may be why. 'Every VM is busy' is left as it is: -Wait expects it.
+# error, since a full drive may be why. The error keeps its marks: -Wait and the exit codes use them.
 function Add-LowDiskNote {
     param([Parameter(Mandatory)][scriptblock]$Script)
     try { & $Script }
     catch {
-        if ($_.Exception.Data['vmtestBusy']) { throw }
         $note = Get-LowDiskNote
         if (-not $note) { throw }
-        throw (New-Object System.InvalidOperationException("$($_.Exception.Message) $note", $_.Exception))
+        $e = New-Object System.InvalidOperationException("$($_.Exception.Message) $note", $_.Exception)
+        foreach ($k in $_.Exception.Data.Keys) { $e.Data[$k] = $_.Exception.Data[$k] }
+        throw $e
     }
     Get-LowDiskNote
 }

@@ -450,7 +450,12 @@ Describe 'low disk space' {
         $e = $null
         try { Invoke-VmTestBegin -Repo 'Mine' -Branch 'x' } catch { $e = $_.Exception }
         $e.Data['vmtestBusy'] | Should Be $true
-        $e.Message | Should Not Match 'Low disk space'
+        $e.Message | Should Match 'is in use by Other / work.* Low disk space: this PC has 12\.0 GB free'
+        InModuleScope VmTest {
+            $e = $null
+            try { Add-LowDiskNote { $b = New-BusyError 'held'; $b.Data['vmtestSameTask'] = $true; throw $b } } catch { $e = $_.Exception }
+            $e.Data['vmtestSameTask'] | Should Be $true
+        }
     }
     It 'status says in plain words that Hyper-V paused a VM, and what to do' {
         Use-FakeHyperV -State 'PausedCritical'
