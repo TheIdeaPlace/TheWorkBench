@@ -19,6 +19,8 @@ if len(sys.argv) not in (2, 3) or not pathlib.Path(sys.argv[1]).is_dir():
     sys.exit("Usage: python build_reader.py <export folder> [output folder]")
 SRC = pathlib.Path(sys.argv[1]).resolve()
 OUT = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) == 3 else SRC / "reader"
+if OUT == SRC or OUT in SRC.parents:
+    sys.exit("The output folder can't be the export folder or a folder that holds it.")
 LIMIT = 3000          # longest tool input or output shown
 STEPS_PER_PAGE = 200
 esc = lambda s: html.escape(str(s if s is not None else ""))
@@ -48,7 +50,21 @@ def render(text, shift=2):
 
 
 def load(path):
-    return json.loads(path.read_text("utf-8"))
+    """Half an emoji, left by text cut short, can't be written, so it becomes "?"."""
+    return clean(json.loads(path.read_text("utf-8")))
+
+
+def clean(v):
+    if isinstance(v, str):
+        return v.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(v, list):
+        return [clean(x) for x in v]
+    return {clean(k): clean(x) for k, x in v.items()} if isinstance(v, dict) else v
+
+
+def safe(name):
+    """An id from the export, fit for a file name."""
+    return re.sub(r"[^A-Za-z0-9_-]", "_", str(name))
 
 
 def find(name, folder=None):
@@ -62,7 +78,7 @@ def items(name, key=None):
     for p in find(name):
         data = load(p)
         out += data[key] if key else data
-    return out
+    return list({json.dumps(x, sort_keys=True): x for x in out}.values())  # the same zip extracted twice
 
 
 def one(name, default):
@@ -156,13 +172,16 @@ if not find("conversations.json") and not find("messages.json"):
     sys.exit(f"No Claude export found in {SRC}. Unzip the files you downloaded into it first.")
 
 # Chats -----------------------------------------------------------------------
-chats = sorted(items("conversations.json"), key=lambda c: c["updated_at"], reverse=True)
+chats = {}
+for c in sorted(items("conversations.json"), key=lambda c: c["updated_at"]):
+    chats[c["uuid"]] = c      # the newest copy, if two exports are in the folder
+chats = sorted(chats.values(), key=lambda c: c["updated_at"], reverse=True)
 rows = []
 for c in chats:
-    url, title = f"chats/{c['uuid']}.html", c["name"] or "Untitled chat"
+    url, title = f"chats/{safe(c['uuid'])}.html", c["name"] or "Untitled chat"
     body = [f"<p>Started {stamp(c['created_at'])}. Last active {stamp(c['updated_at'])}. {plural(len(c['chat_messages']), 'message')}.</p>"]
     if c["summary"]:
-        body.append("<details><summary>Claude's summary of this chat</summary>" + render(c["summary"]) + "</details>")
+        body.append("<details><summary>Claude's summary of this chat</summary>" + render(c["summary"], 1) + "</details>")
     for i, m in enumerate(c["chat_messages"], 1):
         who = "You" if m["sender"] == "human" else "Claude"
         body.append(f'<h2 id="m{i}">{who}, {stamp(m["created_at"])}</h2>')
@@ -200,8 +219,10 @@ for c in chats:
                 steps.append(("Result", result_text(b.get("content"))))
             else:
                 counts["skipped " + kind] += 1
+                if kind not in ("injected_prompt_block", "token_budget"):  # Claude's own bookkeeping
+                    steps.append((f"{kind}, not shown", ""))
         flush()
-        if not said and m["text"].strip() and not m["content"]:
+        if not said and (m["text"] or "").strip():
             said.append(m["text"])
             body.append(render(m["text"]))
         search.append([title, f"{url}#m{i}", f"{who}, {stamp(m['created_at'])}", "\n".join(said)])
@@ -211,10 +232,14 @@ for c in chats:
 page("chats.html", "Chats", f"<p>{plural(len(chats), 'chat')}, newest first.</p>" + table(("Chat", "Last active", "Messages"), rows))
 
 # Cloud project conversation, one page per day ----------------------------------
+def files(m):
+    return "Files (names only): " + esc(", ".join(a["name"] or "unnamed" for a in m["attachments"])) if m["attachments"] else ""
+
+
 msgs = sorted(cloud("messages.json"), key=lambda m: m["created_at"])
 threads = collections.OrderedDict()
 for m in msgs:
-    threads.setdefault(m["thread_root_message_id"], []).append(m)
+    threads.setdefault(m["thread_root_message_id"] or m["message_id"], []).append(m)
 days = collections.OrderedDict()
 for t in threads.values():
     days.setdefault(when(t[0]["created_at"]).date(), []).append(t)
@@ -235,17 +260,18 @@ for n, d in enumerate(order):
             if m["text"]:
                 body.append(f'<h3 id="{esc(mid)}">{who}, {stamp(m["created_at"])}</h3>' + render(m["text"], 3))
                 search.append([title, f"{url}#{mid}", f"{who}, {stamp(m['created_at'])}", m["text"]])
-            elif m["notice"]:
+            if m["notice"]:
                 body.append(f'<p>Notice, {stamp(m["created_at"])}: {esc(m["notice"]["text"])}</p>')
             if m["attachments"]:
-                body.append("<p>Files (names only): " + esc(", ".join(a["name"] or "unnamed" for a in m["attachments"])) + "</p>")
+                body.append(f"<p>{files(m)}</p>")
             counts["project messages"] += 1
     if notices:
         body.append(f"<h2>Notices outside a thread</h2><details><summary>{plural(len(notices), 'notice')}</summary><ul>" + "".join(
-            f"<li>{stamp(m['created_at'])}: {esc((m['notice'] or {}).get('text') or 'Empty message')}</li>" for m in notices) + "</ul></details>")
+            f"<li>{stamp(m['created_at'])}: {'. '.join(x for x in (esc((m['notice'] or {}).get('text')), files(m)) if x) or 'Empty message'}</li>" for m in notices) + "</ul></details>")
         counts["project messages"] += len(notices)
     links = [f'<a href="{order[j]}.html">{w}: {day(order[j])}</a>' for j, w in ((n - 1, "Previous day"), (n + 1, "Next day")) if 0 <= j < len(order)]
-    body.append("<h2>More days</h2><ul>" + "".join(f"<li>{x}</li>" for x in links) + "</ul>")
+    if links:
+        body.append("<h2>More days</h2><ul>" + "".join(f"<li>{x}</li>" for x in links) + "</ul>")
     page(url, title, f"<p>{plural(k, 'thread')}.</p>" + "\n".join(body), (("index.html", "Export home"), ("project.html", "All days")))
     rows.append((f'<a href="{url}">{day(d)}</a>', str(k), str(sum(map(len, days[d])))))
 page("project.html", "Cloud project conversation", "<p>Each thread is on the day it started. Newest day first.</p>" + table(("Day", "Threads", "Messages, notices included"), rows[::-1]))
@@ -253,7 +279,7 @@ page("project.html", "Cloud project conversation", "<p>Each thread is on the day
 # Cloud session work logs -------------------------------------------------------
 sessions = collections.defaultdict(list)
 for e in cloud("channel_session_transcripts.json"):
-    sessions[e["session_id"]].append(e)
+    sessions[safe(e["session_id"])].append(e)
 rows = []
 for sid, events in sorted(sessions.items(), key=lambda kv: min(e["created_at"] for e in kv[1]), reverse=True):
     events.sort(key=lambda e: e["created_at"])
@@ -270,7 +296,7 @@ for sid, events in sorted(sessions.items(), key=lambda kv: min(e["created_at"] f
                 else:
                     steps.append(["Result with no matching step", e["created_at"], "", result_text(b["content"]), bool(b["is_error"])])
             else:
-                steps.append(["Text given to Claude", e["created_at"], b["text"] or "", None, False])
+                steps.append(["Text given to Claude" if b["type"] == "text" else f"{b['type']}, not shown", e["created_at"], b.get("text") or "", None, False])
     pages = max(1, -(-len(steps) // STEPS_PER_PAGE))
     title = f"Cloud session, {stamp(events[0]['created_at'])}"
     for n in range(pages):
@@ -279,7 +305,8 @@ for sid, events in sorted(sessions.items(), key=lambda kv: min(e["created_at"] f
         for tool, t, inp, res, bad in steps[n * STEPS_PER_PAGE:(n + 1) * STEPS_PER_PAGE]:
             body.append(f"<li><details><summary>{esc(tool)}, {stamp(t)}{', failed' if bad else ''}</summary>" + (f"<p>Input</p><pre>{esc(clip(inp))}</pre>" if inp else "")
                         + (f"<p>Result</p><pre>{esc(clip(res))}</pre>" if res else "") + "</details></li>")
-        body.append("</ol><ul>" + "".join(f'<li><a href="{name(j)}">{w}</a></li>' for j, w in ((n - 1, "Previous page"), (n + 1, "Next page")) if 0 <= j < pages) + "</ul>")
+        links = "".join(f'<li><a href="{name(j)}">{w}</a></li>' for j, w in ((n - 1, "Previous page"), (n + 1, "Next page")) if 0 <= j < pages)
+        body.append("</ol>" + (f"<ul>{links}</ul>" if links else ""))
         page("sessions/" + name(n), title + (f", page {n + 1}" if pages > 1 else ""), "".join(body), (("index.html", "Export home"), ("sessions.html", "All cloud sessions")))
     counts["sessions"] += 1
     top = ", ".join(k for k, _ in collections.Counter(s[0] for s in steps).most_common(3))
@@ -342,12 +369,13 @@ page("account.html", "Account, finance and usage", "".join(body))
 const MAX=200;
 document.getElementById('f').addEventListener('submit',e=>{e.preventDefault();out.replaceChildren();
 const words=q.value.toLowerCase().split(/\\s+/).filter(Boolean);if(!words.length){st.textContent='Type something to search for.';return}
+history.replaceState(null,'','#'+new URLSearchParams({q:q.value}));
 let n=0;for(const [title,url,who,text] of DATA){const all=(title+' '+text).toLowerCase();if(!words.every(w=>all.includes(w)))continue;
 if(++n>MAX)continue;const li=document.createElement('li'),a=document.createElement('a'),p=document.createElement('p');
 a.href=url;a.textContent=title+': '+who;const i=Math.max(0,text.toLowerCase().indexOf(words[0])-80);
 p.textContent=text.slice(i,i+240).replace(/\\s+/g,' ');li.append(a,p);out.append(li)}
 st.textContent=n===0?'No matches.':n+(n===1?' match.':' matches.')+(n>MAX?' Showing the first '+MAX+'.':'')});
-const start=new URLSearchParams(location.search).get('q');if(start){q.value=start;document.getElementById('f').requestSubmit()}""", "utf-8")
+const start=new URLSearchParams(location.hash.slice(1)).get('q');if(start){q.value=start;document.getElementById('f').requestSubmit()}""", "utf-8")
 page("search.html", "Search", """<form id="f"><label for="q">Search for</label> <input id="q" type="search"> <button>Search</button></form>
 <p>Finds messages that have every word you type, in chats, the cloud project conversation and memory. It doesn't search tool steps.</p>
 <p id="st" role="status"></p><h2>Results</h2><ol id="out"></ol>""", script='<script src="search-data.js"></script><script src="search.js"></script>')
@@ -359,4 +387,7 @@ page("index.html", "Claude data export", "<ul>" + "".join(f'<li><a href="{u}">{t
 
 assert counts["project messages"] == len(msgs), "project messages lost"
 assert counts["chat messages"] == sum(len(c["chat_messages"]) for c in chats), "chat messages lost"
+for k, n in counts.items():
+    if k.startswith("skipped "):
+        print(f"Not shown: {plural(n, k[8:] + ' block')}")
 print(f"{plural(counts['pages'], 'page')} written. Open {OUT / 'index.html'}")

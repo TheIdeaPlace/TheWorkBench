@@ -1,5 +1,7 @@
 # An export is private and this repository is public.
 *.json
 *.zip
+*.html
+search-data.js
 reader/
 __pycache__/

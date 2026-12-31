@@ -32,7 +32,7 @@ Sections missing from the export are empty.
 
 ## Privacy
 
-Exports and the pages made from them hold private data. The pages load nothing from the web. The `.gitignore` here keeps exports out of this public repository.
+Exports and the pages made from them hold private data. The pages load nothing from the web. Keep both outside this public repository. The `.gitignore` here is only a backstop: it covers this folder alone.
 
 ## Test
 
