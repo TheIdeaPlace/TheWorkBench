@@ -1,0 +1,5 @@
+# An export is private and this repository is public.
+*.json
+*.zip
+reader/
+__pycache__/

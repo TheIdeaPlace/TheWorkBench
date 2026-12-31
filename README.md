@@ -141,6 +141,12 @@ check and assemble a demo. The first one was a 25-minute tour of QuickMail.
 
 [View Project][18]
 
+### claude-export-reader
+Turns a Claude data export into local web pages you can read and search: chats, cloud project
+conversation, session logs and memory. A Python script; the pages load nothing from the web.
+
+[View Project][19]
+
 ## Getting Started
 
 ## Requirements
@@ -171,3 +177,4 @@ Contributions to existing projects are welcome. If you have a script, app or oth
 [16]:	./vmtest
 [17]:	./quickcalc
 [18]:	./audio-demo
+[19]:	./claude-export-reader
