@@ -89,3 +89,17 @@ updates:
       nuget:
         patterns:
           - "*"
+
+  # claude-export-reader/requirements.txt: one package, the Markdown
+  # converter. An entry of its own, so it can be checked against a real
+  # export without waiting on the audio-demo packages.
+  - package-ecosystem: pip
+    directory: "/claude-export-reader"
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: deps
+    groups:
+      claude-export-reader:
+        patterns:
+          - "*"
